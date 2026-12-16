@@ -85,6 +85,7 @@ object ProofVideoExporter {
         var videoTrack = -1
         var audioTrack = -1
         var muxerStarted = false
+        var videoPtsOffsetUs = -1L // surface timestamps have arbitrary origin; normalize to 0
         val bufferInfo = MediaCodec.BufferInfo()
 
         fun drain(codec: MediaCodec, isVideo: Boolean, endOfStream: Boolean) {
@@ -103,6 +104,10 @@ object ProofVideoExporter {
                         if (buf != null && bufferInfo.size > 0 && muxerStarted) {
                             buf.position(bufferInfo.offset)
                             buf.limit(bufferInfo.offset + bufferInfo.size)
+                            if (isVideo) {
+                                if (videoPtsOffsetUs < 0) videoPtsOffsetUs = bufferInfo.presentationTimeUs
+                                bufferInfo.presentationTimeUs -= videoPtsOffsetUs
+                            }
                             muxer.writeSampleData(if (isVideo) videoTrack else audioTrack, buf, bufferInfo)
                         }
                         val eos = bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
