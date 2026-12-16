@@ -146,8 +146,13 @@ object ProofVideoExporter {
         var lastStep = -1
         val frameBitmap = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888)
 
+        val exportStartNs = System.nanoTime()
         for (f in 0 until frameCount) {
             val tMs = f * 1000L / FPS
+            // pace surface posting to real-time FPS so encoder timestamps are correct
+            val dueNs = exportStartNs + tMs * 1_000_000L
+            val waitNs = dueNs - System.nanoTime()
+            if (waitNs > 0) Thread.sleep(waitNs / 1_000_000, (waitNs % 1_000_000).toInt())
             player.seekAbsolute(tMs)
             val step = player.currentStep()
             if (step != null && step.index != lastStep) {
