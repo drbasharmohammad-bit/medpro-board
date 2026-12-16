@@ -34,7 +34,8 @@ object ProofVideoExporter {
         Log.i(TAG, "turn ${turn.boardUuid} steps=${turn.timeline.steps.size} totalMs=$totalMs")
 
         val outFile = File(context.getExternalFilesDir(null), "proof_board.mp4")
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val tmpFile = File(context.getExternalFilesDir(null), "proof_board.tmp.mp4")
+        val muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
         // ---- video encoder (surface input) ----
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, W, H).apply {
@@ -178,6 +179,7 @@ object ProofVideoExporter {
         if (muxerStarted) muxer.stop()
         muxer.release()
         inputSurface.release()
+        tmpFile.renameTo(outFile)
         Log.i(TAG, "done: ${outFile.absolutePath} ${outFile.length()} bytes")
         outFile
     }
