@@ -107,7 +107,7 @@ def chat(body: ChatIn):
     ctx = sources.context_text(chunks)
     messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\nنص المصدر:\n" + ctx}]
     messages += [m for m in body.messages if m.get("role") in ("user", "assistant")][-8:]
-    reply = cf_client.chat_text(messages, strong=False, max_tokens=900, temperature=0.3)
+    reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.3)
     return {"reply": reply, "sourceIds": [c["id"] for c in chunks]}
 
 

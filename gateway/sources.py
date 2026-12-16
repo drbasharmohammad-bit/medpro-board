@@ -44,10 +44,19 @@ def retrieve(query: str, k: int = 5) -> list[dict]:
     scored = []
     for c in corpus:
         overlap = len(q & c["_tokens"])
-        if overlap:
-            scored.append((overlap, c))
+        topic_overlap = len(q & _tokens(c.get("topic", "")))
+        score = overlap + 2 * topic_overlap
+        if score:
+            scored.append((score, c))
     scored.sort(key=lambda x: -x[0])
-    return [c for _, c in scored[:k]]
+    top = [c for _, c in scored[:k]]
+    # ensure reference-course (Davidson) chunks with a topic match are represented:
+    # Arabic queries score poorly against English text without the topic boost path
+    davidson = [c for _, c in scored if c["id"].startswith("davidson:")]
+    for d in davidson[:2]:
+        if d not in top:
+            top.append(d)
+    return top[: k + 2]
 
 
 def context_text(chunks: list[dict], max_chars: int = 6000) -> str:
