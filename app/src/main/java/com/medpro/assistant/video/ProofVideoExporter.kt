@@ -25,11 +25,31 @@ object ProofVideoExporter {
     private const val H = 1280
     private const val FPS = 24
 
+    private val running = java.util.concurrent.atomic.AtomicBoolean(false)
+
     suspend fun export(
         context: Context,
         turnAsset: String = "proof_turn.json",
         outName: String = "proof_board.mp4"
     ): File = withContext(Dispatchers.Default) {
+        // Single-flight: activity recreation must not start a second export
+        // writing the same file (that interleaves two muxers into garbage).
+        if (!running.compareAndSet(false, true)) {
+            Log.i(TAG, "export already running; ignoring duplicate trigger")
+            return@withContext File(context.getExternalFilesDir(null), outName)
+        }
+        try {
+            exportInternal(context, turnAsset, outName)
+        } finally {
+            running.set(false)
+        }
+    }
+
+    private suspend fun exportInternal(
+        context: Context,
+        turnAsset: String,
+        outName: String
+    ): File {
         val json = context.assets.open(turnAsset).bufferedReader().readText()
         val turn = BoardJson.parseTurn(json)
         val player = TurnPlayer(SilentSpeechOutput())
@@ -38,7 +58,10 @@ object ProofVideoExporter {
         Log.i(TAG, "turn ${turn.boardUuid} steps=${turn.timeline.steps.size} totalMs=$totalMs")
 
         val outFile = File(context.getExternalFilesDir(null), outName)
-        val tmpFile = File(context.getExternalFilesDir(null), "$outName.tmp.mp4")
+        val tmpFile = File(
+            context.getExternalFilesDir(null),
+            "$outName.${System.currentTimeMillis()}.tmp.mp4"
+        )
         val muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
         // ---- video encoder (surface input) ----

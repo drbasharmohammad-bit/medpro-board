@@ -20,6 +20,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private val exportLaunched = java.util.concurrent.atomic.AtomicBoolean(false)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -30,12 +34,16 @@ class MainActivity : ComponentActivity() {
 
         // Proof-video export trigger (CI/emulator): --ez export_proof true
         // Optional: --es turn_asset test_turn.json --es out_name test_board.mp4
+        // Single-flight across activity recreations: only the first trigger
+        // launches (and finishes); duplicates must not finish() mid-export.
         if (intent?.getBooleanExtra("export_proof", false) == true) {
-            val turnAsset = intent.getStringExtra("turn_asset") ?: "proof_turn.json"
-            val outName = intent.getStringExtra("out_name") ?: "proof_board.mp4"
-            CoroutineScope(Dispatchers.Main).launch {
-                ProofVideoExporter.export(this@MainActivity, turnAsset, outName)
-                finish()
+            if (exportLaunched.compareAndSet(false, true)) {
+                val turnAsset = intent.getStringExtra("turn_asset") ?: "proof_turn.json"
+                val outName = intent.getStringExtra("out_name") ?: "proof_board.mp4"
+                CoroutineScope(Dispatchers.Main).launch {
+                    ProofVideoExporter.export(this@MainActivity, turnAsset, outName)
+                    finish()
+                }
             }
             return
         }
