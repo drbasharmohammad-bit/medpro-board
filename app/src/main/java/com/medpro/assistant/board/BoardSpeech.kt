@@ -132,7 +132,11 @@ class MediaPlayerSpeechOutput(
     override fun setSpeed(rate: Float) {
         speed = rate
         if (android.os.Build.VERSION.SDK_INT >= 23) {
-            try { current?.playbackParams = current?.playbackParams?.setSpeed(rate) } catch (e: Exception) { }
+            try {
+                val mp = current
+                val params = mp?.playbackParams
+                if (mp != null && params != null) mp.playbackParams = params.setSpeed(rate)
+            } catch (e: Exception) { }
         }
     }
 

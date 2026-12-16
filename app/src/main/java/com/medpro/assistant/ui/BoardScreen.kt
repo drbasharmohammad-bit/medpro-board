@@ -40,8 +40,8 @@ import java.io.FileOutputStream
 
 enum class BoardMode { WATCH, DRAW, ERASE }
 
-private val Maroon = Color(0xFF6D1F2C)
-private val Gold = Color(0xFFC9A227)
+private val BoardMaroon = Color(0xFF6D1F2C)
+private val BoardGold = Color(0xFFC9A227)
 private val Cream = Color(0xFFE8DCC3)
 private val DarkBar = Color(0xE61F1418)
 
@@ -153,7 +153,7 @@ fun BoardScreen(
             if (scanProgress >= 0f) {
                 val y = size.height * scanProgress
                 drawRect(Color(0x22C9A227), Offset(0f, y - 60f), Size(size.width, 60f))
-                drawLine(Gold, Offset(0f, y), Offset(size.width, y), strokeWidth = 4f)
+                drawLine(BoardGold, Offset(0f, y), Offset(size.width, y), strokeWidth = 4f)
             }
         }
 
@@ -205,7 +205,7 @@ fun BoardScreen(
                     Box(
                         Modifier.weight(1f).height(4.dp).background(
                             when {
-                                i == player.currentStepIndex -> Gold
+                                i == player.currentStepIndex -> BoardGold
                                 i < player.currentStepIndex -> Color(0xFF8A6D2F)
                                 else -> Color(0xFF4A3438)
                             },
@@ -232,7 +232,7 @@ fun BoardScreen(
                             else -> player.play()
                         }
                     },
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = Maroon),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = BoardMaroon),
                 ) {
                     Icon(
                         if (player.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -264,19 +264,19 @@ fun BoardScreen(
                     mode = if (mode == BoardMode.DRAW) BoardMode.WATCH else BoardMode.DRAW
                     if (mode == BoardMode.DRAW) ink.tool = InkTool.PEN
                 }) {
-                    Icon(Icons.Filled.Edit, "رسم", tint = if (mode == BoardMode.DRAW) Gold else Color.White)
+                    Icon(Icons.Filled.Edit, "رسم", tint = if (mode == BoardMode.DRAW) BoardGold else Color.White)
                 }
             }
             if (mode != BoardMode.WATCH) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { ink.tool = InkTool.PEN; mode = BoardMode.DRAW }) {
-                        Text("قلم", color = if (ink.tool == InkTool.PEN && mode == BoardMode.DRAW) Gold else Color.White)
+                        Text("قلم", color = if (ink.tool == InkTool.PEN && mode == BoardMode.DRAW) BoardGold else Color.White)
                     }
                     TextButton(onClick = { ink.tool = InkTool.MARKER; mode = BoardMode.DRAW }) {
-                        Text("تظليل", color = if (ink.tool == InkTool.MARKER && mode == BoardMode.DRAW) Gold else Color.White)
+                        Text("تظليل", color = if (ink.tool == InkTool.MARKER && mode == BoardMode.DRAW) BoardGold else Color.White)
                     }
                     TextButton(onClick = { ink.tool = InkTool.ERASER; mode = BoardMode.ERASE }) {
-                        Text("ممحاة", color = if (mode == BoardMode.ERASE) Gold else Color.White)
+                        Text("ممحاة", color = if (mode == BoardMode.ERASE) BoardGold else Color.White)
                     }
                     IconButton(onClick = { ink.undo(); frame++ }) {
                         Icon(Icons.Filled.Undo, "تراجع", tint = Color.White)
@@ -306,14 +306,14 @@ fun BoardScreen(
                     modifier = Modifier.weight(1f),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                        focusedBorderColor = Gold, unfocusedBorderColor = Color(0xFF4A3438),
+                        focusedBorderColor = BoardGold, unfocusedBorderColor = Color(0xFF4A3438),
                     ),
                     singleLine = true,
                 )
                 IconButton(onClick = {
                     if (askText.isNotBlank()) { onAsk(askText.trim()); askText = "" }
                 }) {
-                    Icon(Icons.AutoMirrored.Filled.Send, "إرسال", tint = Gold)
+                    Icon(Icons.AutoMirrored.Filled.Send, "إرسال", tint = BoardGold)
                 }
             }
         }
@@ -371,7 +371,7 @@ fun BoardScreen(
                                 IconButton(onClick = { rating = s }) {
                                     Icon(
                                         Icons.Filled.Star, "$s",
-                                        tint = if (s <= rating) Gold else Color.Gray,
+                                        tint = if (s <= rating) BoardGold else Color.Gray,
                                     )
                                 }
                             }

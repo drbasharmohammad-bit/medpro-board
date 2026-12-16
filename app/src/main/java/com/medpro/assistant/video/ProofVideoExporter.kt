@@ -7,7 +7,7 @@ import android.media.*
 import android.util.Log
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.medpro.assistant.board.*
-import com.medpro.assistant.ui.SilentSpeechOutput
+import com.medpro.assistant.board.SilentSpeechOutput
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File

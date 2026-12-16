@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.medpro.assistant.board.BoardJson
 import com.medpro.assistant.board.BoardTurn
+import com.medpro.assistant.board.StoredBoard
 import com.medpro.assistant.board.TurnPlayer
 import com.medpro.assistant.data.*
 import kotlinx.coroutines.Dispatchers
