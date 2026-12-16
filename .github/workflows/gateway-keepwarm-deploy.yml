@@ -1,0 +1,51 @@
+name: Gateway keep-warm and auto-deploy
+
+# The Render free tier sleeps when idle (first request then takes ~50s),
+# and this service was created via API from a public repo URL, so Render's
+# own commit auto-deploy does not fire. This workflow (free on a public
+# repo) keeps the gateway awake and triggers a deploy through the Render
+# Deploy Hook whenever gateway code changes on main.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "gateway/**"
+  workflow_dispatch:
+
+jobs:
+  keepwarm:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping gateway health
+        run: |
+          curl -sS -m 90 -w "\nHTTP:%{http_code} time:%{time_total}s\n" \
+            https://medpro-board-gateway.onrender.com/health
+
+  deploy:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger Render deploy
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$HOOK" ]; then
+            echo "RENDER_DEPLOY_HOOK secret not set yet; skipping deploy trigger."
+            exit 0
+          fi
+          curl -sS -m 60 -X POST "$HOOK" -w "\nHTTP:%{http_code}\n"
+      - name: Wait for gateway health after deploy
+        run: |
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /tmp/health.json -w "%{http_code}" -m 30 \
+              https://medpro-board-gateway.onrender.com/health || echo 000)
+            echo "attempt $i: HTTP $code"
+            if [ "$code" = "200" ]; then cat /tmp/health.json; exit 0; fi
+            sleep 20
+          done
+          echo "Gateway did not report healthy after deploy trigger."
+          exit 1
