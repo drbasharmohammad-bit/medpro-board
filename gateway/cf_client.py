@@ -22,9 +22,10 @@ _usage = {"neurons": 0.0, "calls": 0, "by_model": {}}
 
 
 def _post(body: dict, timeout: int = 120) -> dict:
+    import http.client
     data = json.dumps(body).encode()
     last_err = None
-    for attempt in range(3):
+    for attempt in range(5):
         req = urllib.request.Request(
             CF_URL, data=data,
             headers={"Content-Type": "application/json",
@@ -32,7 +33,11 @@ def _post(body: dict, timeout: int = 120) -> dict:
                      "User-Agent": "medpro-board-gateway/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                out = json.loads(resp.read().decode())
+                try:
+                    raw = resp.read()
+                except http.client.IncompleteRead as e:
+                    raw = e.partial or b""
+                out = json.loads(raw.decode())
             if not out.get("ok"):
                 raise RuntimeError(out.get("error", "cf error"))
             result = out.get("result", {})
