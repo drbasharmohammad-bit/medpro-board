@@ -218,7 +218,7 @@ object ProofVideoExporter {
         inputSurface.release()
         tmpFile.renameTo(outFile)
         Log.i(TAG, "done: ${outFile.absolutePath} ${outFile.length()} bytes")
-        outFile
+        return outFile
     }
 
     private fun renderFrame(
