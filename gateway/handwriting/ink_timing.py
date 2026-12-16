@@ -176,11 +176,12 @@ def align_step(marks, word_timings, duration_ms):
             if k + 1 < len(anchors):
                 fill_gap(gap_idxs, ends[i] + 30.0, starts[nxt] - 30.0)
             else:
-                # tail: natural pace, compressed only if it overruns the step
-                avail = max(limit - (ends[i] + 30.0), 0.0)
+                # tail: natural pace, but always compressed into the step
+                # (at most ~700ms of overrun past the speech limit)
+                avail = limit - (ends[i] + 30.0)
                 need = sum(max(units[j]["natural"], 120.0) for j in gap_idxs)
-                fill_gap(gap_idxs, ends[i] + 30.0,
-                         ends[i] + 30.0 + min(need, avail) if avail > 0 else ends[i] + 30.0 + need)
+                tail_span = min(need, avail) if avail > 0 else min(need, 350.0)
+                fill_gap(gap_idxs, ends[i] + 30.0, ends[i] + 30.0 + tail_span)
     else:
         fill_gap(list(range(len(units))), 0.0, min(total_natural, limit))
 
