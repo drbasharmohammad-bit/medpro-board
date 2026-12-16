@@ -1,0 +1,281 @@
+package com.medpro.assistant.board
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * Board engine model — structure follows the Knowunity whiteboard design
+ * extracted in BOARD_SPEC.md (BoardScene / BoardItem / BoardMark / BoardPath /
+ * BoardInk / BoardTimeline / BoardTimelineStep / BoardSpeech), reimplemented
+ * in Kotlin/Compose. JSON keys are camelCase per spec (boardUuid, speechText...).
+ */
+
+data class BoardPoint(
+    val x: Float,
+    val y: Float,
+    val pressure: Float = 0.5f,
+    val velocity: Float = 0f,
+    val timestampMs: Long = 0L
+)
+
+data class BoardPath(val points: List<BoardPoint>) {
+    val length: Float by lazy {
+        var sum = 0f
+        for (i in 1 until points.size) {
+            val dx = points[i].x - points[i - 1].x
+            val dy = points[i].y - points[i - 1].y
+            sum += kotlin.math.sqrt(dx * dx + dy * dy)
+        }
+        sum
+    }
+
+    /** Point at [fraction] of arc length, plus the partial polyline up to it. */
+    fun partialAt(fraction: Float): Pair<BoardPoint, List<BoardPoint>> {
+        if (points.isEmpty()) return BoardPoint(0f, 0f) to emptyList()
+        if (fraction >= 1f) return points.last() to points
+        val target = length * fraction
+        var acc = 0f
+        val out = mutableListOf(points[0])
+        for (i in 1 until points.size) {
+            val a = points[i - 1]
+            val b = points[i]
+            val seg = kotlin.math.hypot(b.x - a.x, b.y - a.y)
+            if (acc + seg >= target) {
+                val r = if (seg > 0f) (target - acc) / seg else 0f
+                val p = BoardPoint(a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r)
+                out.add(p)
+                return p to out
+            }
+            out.add(b)
+            acc += seg
+        }
+        return points.last() to out
+    }
+}
+
+enum class BoardMarkKind {
+    TEXT, PATH, ARROW, RULE, FRAME, RING, HIGHLIGHT, NOTE;
+
+    companion object {
+        fun fromWire(s: String): BoardMarkKind = when (s.lowercase()) {
+            "text" -> TEXT
+            "arrow" -> ARROW
+            "rule" -> RULE
+            "frame" -> FRAME
+            "ring", "circle" -> RING
+            "highlight" -> HIGHLIGHT
+            "note" -> NOTE
+            else -> PATH
+        }
+    }
+}
+
+data class BoardMark(
+    val kind: BoardMarkKind,
+    val paths: List<BoardPath>,
+    val colorArgb: Long,
+    val thickness: Float,
+    val text: String? = null,
+    val order: Int = 0
+) {
+    val totalLength: Float get() = paths.sumOf { it.length.toDouble() }.toFloat()
+}
+
+data class BoardItem(
+    val id: String,
+    val marks: List<BoardMark>
+)
+
+data class WordTiming(val word: String, val startMs: Long, val endMs: Long)
+
+data class BoardFocus(val cx: Float, val cy: Float, val zoom: Float)
+
+data class BoardTimelineStep(
+    val index: Int,
+    val marks: List<BoardMark>,
+    val speechText: String,
+    val speechAudio: String? = null,
+    val speechDurationMs: Long = 0L,
+    val wordTimings: List<WordTiming> = emptyList(),
+    val focus: BoardFocus? = null,
+    val delayMs: Long = 0L
+) {
+    val totalInkLength: Float get() = marks.sumOf { it.totalLength.toDouble() }.toFloat()
+}
+
+data class BoardTimeline(val steps: List<BoardTimelineStep>)
+
+data class BoardTurn(
+    val boardUuid: String,
+    val question: String,
+    val boardWidth: Float,
+    val boardHeight: Float,
+    val timeline: BoardTimeline
+)
+
+/** Student ink (their WhiteboardInkStroke / WhiteboardInkGroup). */
+data class InkStroke(
+    val points: List<BoardPoint>,
+    val colorArgb: Long,
+    val thickness: Float,
+    val index: Int
+)
+
+data class InkGroup(val groupId: String, val strokes: List<InkStroke>)
+
+/** Stored board (their WhiteboardStoredBoard) — local persistence unit. */
+data class StoredBoard(
+    val boardUuid: String,
+    val version: Int,
+    val title: String,
+    val createdAtMs: Long,
+    val turns: List<BoardTurn>,
+    val studentInk: List<InkGroup>,
+    val thumbnailPath: String? = null
+)
+
+object BoardJson {
+
+    fun parseTurn(json: String): BoardTurn {
+        val root = JSONObject(json)
+        val board = root.optJSONObject("board") ?: JSONObject()
+        val stepsArr = root.optJSONArray("steps") ?: JSONArray()
+        val steps = mutableListOf<BoardTimelineStep>()
+        for (i in 0 until stepsArr.length()) {
+            val s = stepsArr.getJSONObject(i)
+            val marks = mutableListOf<BoardMark>()
+            val marksArr = s.optJSONArray("marks") ?: JSONArray()
+            for (j in 0 until marksArr.length()) {
+                marks.add(parseMark(marksArr.getJSONObject(j), j))
+            }
+            val words = mutableListOf<WordTiming>()
+            val wordsArr = s.optJSONArray("wordTimings") ?: JSONArray()
+            for (k in 0 until wordsArr.length()) {
+                val w = wordsArr.getJSONObject(k)
+                words.add(
+                    WordTiming(
+                        w.optString("word"),
+                        w.optLong("startMs"),
+                        w.optLong("endMs")
+                    )
+                )
+            }
+            val focusObj = s.optJSONObject("focus")
+            steps.add(
+                BoardTimelineStep(
+                    index = s.optInt("index", i),
+                    marks = marks,
+                    speechText = s.optString("speechText"),
+                    speechAudio = s.optString("speechAudio").ifBlank { null },
+                    speechDurationMs = s.optLong("speechDurationMs"),
+                    wordTimings = words,
+                    focus = focusObj?.let {
+                        BoardFocus(
+                            it.optDouble("cx").toFloat(),
+                            it.optDouble("cy").toFloat(),
+                            it.optDouble("zoom", 1.0).toFloat()
+                        )
+                    },
+                    delayMs = s.optLong("delayMs")
+                )
+            )
+        }
+        return BoardTurn(
+            boardUuid = root.optString("boardUuid", "proof"),
+            question = root.optString("question"),
+            boardWidth = board.optDouble("width", 1600.0).toFloat(),
+            boardHeight = board.optDouble("height", 2400.0).toFloat(),
+            timeline = BoardTimeline(steps)
+        )
+    }
+
+    private fun parseMark(m: JSONObject, order: Int): BoardMark {
+        val paths = mutableListOf<BoardPath>()
+        val pathsArr = m.optJSONArray("paths") ?: JSONArray()
+        for (i in 0 until pathsArr.length()) {
+            val ptsArr = pathsArr.getJSONArray(i)
+            val pts = mutableListOf<BoardPoint>()
+            for (j in 0 until ptsArr.length()) {
+                val el = ptsArr.get(j)
+                when (el) {
+                    is JSONArray -> pts.add(
+                        BoardPoint(el.optDouble(0).toFloat(), el.optDouble(1).toFloat())
+                    )
+                    is JSONObject -> pts.add(
+                        BoardPoint(
+                            el.optDouble("x").toFloat(),
+                            el.optDouble("y").toFloat(),
+                            el.optDouble("pressure", 0.5).toFloat(),
+                            el.optDouble("velocity").toFloat(),
+                            el.optLong("timestamp")
+                        )
+                    )
+                }
+            }
+            if (pts.size >= 2) paths.add(BoardPath(pts))
+        }
+        return BoardMark(
+            kind = BoardMarkKind.fromWire(m.optString("kind", "path")),
+            paths = paths,
+            colorArgb = parseColor(m.optString("color", "#1A237E")),
+            thickness = m.optDouble("thickness", m.optDouble("width", 7.0)).toFloat(),
+            text = m.optString("text").ifBlank { null },
+            order = m.optInt("order", order)
+        )
+    }
+
+    fun parseColor(hex: String): Long {
+        val clean = hex.removePrefix("#")
+        return try {
+            val v = clean.toLong(16)
+            if (clean.length == 6) 0xFF000000L or v else v
+        } catch (e: Exception) {
+            0xFF1A237EL
+        }
+    }
+
+    fun turnToJson(turn: BoardTurn): String {
+        val root = JSONObject()
+        root.put("boardUuid", turn.boardUuid)
+        root.put("question", turn.question)
+        root.put("board", JSONObject().put("width", turn.boardWidth).put("height", turn.boardHeight))
+        val steps = JSONArray()
+        for (s in turn.timeline.steps) {
+            val so = JSONObject()
+            so.put("index", s.index)
+            so.put("speechText", s.speechText)
+            so.put("speechAudio", s.speechAudio ?: "")
+            so.put("speechDurationMs", s.speechDurationMs)
+            val marks = JSONArray()
+            for (m in s.marks) {
+                val mo = JSONObject()
+                mo.put("kind", m.kind.name.lowercase())
+                mo.put("color", String.format("#%06X", m.colorArgb and 0xFFFFFF))
+                mo.put("thickness", m.thickness)
+                m.text?.let { mo.put("text", it) }
+                val paths = JSONArray()
+                for (p in m.paths) {
+                    val pts = JSONArray()
+                    for (pt in p.points) {
+                        pts.put(JSONArray().put(pt.x.toDouble()).put(pt.y.toDouble()))
+                    }
+                    paths.put(pts)
+                }
+                mo.put("paths", paths)
+                marks.put(mo)
+            }
+            so.put("marks", marks)
+            val words = JSONArray()
+            for (w in s.wordTimings) {
+                words.put(JSONObject().put("word", w.word).put("startMs", w.startMs).put("endMs", w.endMs))
+            }
+            so.put("wordTimings", words)
+            s.focus?.let {
+                so.put("focus", JSONObject().put("cx", it.cx).put("cy", it.cy).put("zoom", it.zoom))
+            }
+            steps.put(so)
+        }
+        root.put("steps", steps)
+        return root.toString()
+    }
+}

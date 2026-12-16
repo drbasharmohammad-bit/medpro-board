@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+numpy
+Pillow
+scikit-image
+uharfbuzz
+fonttools

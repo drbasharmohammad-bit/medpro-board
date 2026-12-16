@@ -1,0 +1,243 @@
+"""Live board-turn generation: grounded LLM steps -> validated -> laid out -> ink strokes.
+
+The model writes step *content* (speech + board text + optional diagram
+directive) strictly from retrieved source chunks. Layout and stroke
+conversion are deterministic (our handwriting pipeline), so board quality
+does not depend on model coordinates. A structure+grounding validator
+rejects any step whose claims lack source support.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "handwriting"))
+from extract_strokes import load_font, word_strokes  # noqa: E402
+from diagram import diagram, line, arrow  # noqa: E402
+
+import cf_client
+import sources
+
+FONT = load_font()
+BOARD_W, BOARD_H = 1600, 2400
+COLORS = {"ink": "#1A237E", "red": "#C62828", "green": "#2E7D32", "amber": "#B8860B"}
+
+_word_cache: dict[str, tuple] = {}
+_turn_cache: dict[str, dict] = {}
+
+
+def _word(w: str):
+    if w not in _word_cache:
+        _word_cache[w] = word_strokes(FONT, w)
+    return _word_cache[w]
+
+
+def text_mark(text: str, right_x: float, baseline_y: float, em: float,
+              color: str = "ink", align: str = "right") -> dict:
+    words = text.split()
+    data = []
+    total = 0.0
+    gap = em * 0.30
+    for w in words:
+        strokes, bmp, baseline, pad, adv_px = _word(w)
+        scale = em / 600.0
+        ww = adv_px * scale
+        data.append((strokes, baseline, pad, scale, ww))
+        total += ww + gap
+    total -= gap
+    x_cursor = (BOARD_W + total) / 2 if align == "center" else right_x
+    paths = []
+    for strokes, baseline, pad, scale, ww in data:
+        x0 = x_cursor - ww
+        y0 = baseline_y - baseline * scale
+        for s in strokes:
+            paths.append([[round(x0 + (px - pad) * scale, 1), round(y0 + py * scale, 1)] for px, py in s])
+        x_cursor -= ww + gap
+    return {"kind": "text", "text": text, "color": COLORS[color],
+            "thickness": round(em * 0.055, 1), "paths": paths}
+
+
+def text_width(text: str, em: float) -> float:
+    total = 0.0
+    gap = em * 0.30
+    for w in text.split():
+        _, _, _, _, adv_px = _word(w)
+        total += adv_px * (em / 600.0) + gap
+    return total - gap
+
+
+def path_mark(strokes, color="ink", thickness=8, kind="path"):
+    return {"kind": kind, "color": COLORS[color], "thickness": thickness,
+            "paths": [[[round(x, 1), round(y, 1)] for x, y in s] for s in strokes]}
+
+
+def arrow_mark(p0, p1, color="ink", thickness=7, head=28):
+    return path_mark(arrow(p0, p1, head=head), color, thickness, kind="arrow")
+
+
+def rule_mark(p0, p1, color="ink", thickness=6):
+    return path_mark([line(p0, p1, 30)], color, thickness, kind="rule")
+
+
+# ---------------- generation ----------------
+
+GEN_PROMPT = """أنت معلّم طب يشرح على لوح. اكتب خطوات شرح لسؤال الطالب اعتمادًا على نص المصدر المرفق فقط.
+قواعد صارمة:
+- لا معلومة من خارج نص المصدر. كل خطوة يجب أن تستند إلى جمل موجودة في المصدر.
+- اللغة العربية الفصحى البسيطة. المصطلحات الطبية دقيقة كما في المصدر.
+- 7 إلى 9 خطوات بترتيب تعليمي: عنوان، تعريف وآلية، أسباب إن وجدت بالمصدر، نتائج وأعراض، علامات وفحص، خلاصة أو علاج إن وجد بالمصدر.
+- كل خطوة: كلام منطوق (جملة أو جملتان غنيتان) + نص قصير يُكتب على اللوح (سطر إلى 3 أسطر).
+- الخطوة الأولى: speechText يقدّم الدرس، وboardText فارغ أو سطر واحد.
+- إن كان الدرس عن الصمام التاجي: الخطوة الثانية حتمًا تحمل "diagram": "mitral_valve"، وخطوة الآلية تحمل "diagramState": "stenotic"، وخطوة النتائج تحمل "diagramState": "pressure" ثم "lungs" عند ذكر الرئتين.
+- أعد JSON فقط بهذا الشكل:
+{"title": "...", "steps": [{"speechText": "...", "boardText": ["...", "..."], "diagram": null, "diagramState": null, "highlight": "..."}]}
+highlight: أهم عبارة بالخطوة تُكتب بالأحمر (اختياري، وإلا null).
+لا تكتب أي نص خارج JSON."""
+
+
+def _extract_json(text: str) -> dict:
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("no json in model output")
+    return json.loads(m.group(0))
+
+
+def generate_steps(question: str, chunks: list[dict]) -> dict:
+    ctx = sources.context_text(chunks)
+    messages = [
+        {"role": "system", "content": GEN_PROMPT},
+        {"role": "user", "content": f"سؤال الطالب: {question}\n\nنص المصدر:\n{ctx}"},
+    ]
+    raw = cf_client.chat_text(messages, strong=True, max_tokens=1800, temperature=0.25)
+    return _extract_json(raw)
+
+
+def validate_steps(gen: dict, chunks: list[dict]) -> list[str]:
+    """Returns list of problems; empty = valid."""
+    problems = []
+    steps = gen.get("steps")
+    if not isinstance(steps, list) or not (4 <= len(steps) <= 10):
+        return ["steps count invalid"]
+    for i, s in enumerate(steps):
+        speech = (s.get("speechText") or "").strip()
+        board = s.get("boardText") or []
+        if len(speech) < 15:
+            problems.append(f"step {i}: speech too short")
+        if not isinstance(board, list) or not board or any(len(str(b).strip()) < 2 for b in board):
+            problems.append(f"step {i}: boardText invalid")
+        # grounding: key medical terms of the step must be supported by sources
+        score = sources.support_score(speech + " " + " ".join(map(str, board)), chunks)
+        if score < 0.45:
+            problems.append(f"step {i}: weak source support {score:.2f}")
+    return problems
+
+
+# ---------------- layout ----------------
+
+def layout_turn(question: str, gen: dict) -> dict:
+    steps_out = []
+    y = 250.0
+    title = (gen.get("title") or question).strip()
+    diagram_drawn = False
+    for i, s in enumerate(gen["steps"]):
+        marks = []
+        speech = (s.get("speechText") or "").strip()
+        board_lines = [str(b).strip() for b in (s.get("boardText") or []) if str(b).strip()]
+        highlight = (s.get("highlight") or "").strip() or None
+        focus = {"cx": 800, "cy": min(y + 200, 2100), "zoom": 1.0}
+
+        if i == 0:
+            marks.append(text_mark(title, 0, 250, 165, "ink", align="center"))
+            marks.append(rule_mark((430, 305), (1170, 305), "red", 7))
+            y = 430
+            focus = {"cx": 800, "cy": 230, "zoom": 1.15}
+        else:
+            # diagram directives
+            if s.get("diagram") == "mitral_valve" and not diagram_drawn:
+                marks.append(path_mark(diagram["atrium"], "ink", 8))
+                marks.append(path_mark(diagram["ventricle"], "ink", 8))
+                marks.append(path_mark(diagram["ring"], "ink", 11))
+                marks.append(path_mark(diagram["leaflets_normal"], "red", 9))
+                marks.append(text_mark("الأذين الأيسر", 1560, 730, 98, "ink"))
+                marks.append(arrow_mark((1150, 765), (1055, 790), "ink", 6, 24))
+                marks.append(text_mark("البطين الأيسر", 1560, 1270, 98, "ink"))
+                marks.append(arrow_mark((1150, 1305), (1055, 1290), "ink", 6, 24))
+                marks.append(text_mark("وريقتان", 430, 1050, 98, "red"))
+                marks.append(arrow_mark((470, 1030), (700, 1045), "red", 6, 24))
+                diagram_drawn = True
+                y = 1520
+                focus = {"cx": 800, "cy": 1010, "zoom": 0.95}
+            state = s.get("diagramState")
+            if state == "stenotic" and diagram_drawn:
+                marks.append(path_mark(diagram["leaflets_stenotic"], "red", 12))
+                marks.append(path_mark(diagram["flow_restricted"], "green", 9, kind="arrow"))
+                marks.append(text_mark("فوهة ضيقة", 430, 880, 98, "red"))
+                marks.append(arrow_mark((470, 890), (770, 1030), "red", 6, 24))
+                focus = {"cx": 800, "cy": 1000, "zoom": 1.25}
+            elif state == "pressure" and diagram_drawn:
+                marks.append(path_mark(diagram["atrium_enlarged"], "amber", 6))
+                marks.append(path_mark(diagram["pressure_arrow"], "amber", 9, kind="arrow"))
+                marks.append(text_mark("ارتفاع الضغط", 430, 700, 98, "amber"))
+                marks.append(arrow_mark((470, 700), (640, 740), "amber", 6, 24))
+                focus = {"cx": 800, "cy": 800, "zoom": 1.1}
+            elif state == "lungs" and diagram_drawn:
+                marks.append(arrow_mark((560, 700), (330, 560), "amber", 8, 28))
+                marks.append(text_mark("إلى الرئتين", 430, 520, 98, "amber"))
+                focus = {"cx": 800, "cy": 1100, "zoom": 0.95}
+
+            # board text lines flow downward; the board surface grows (camera pans)
+            for ln in board_lines[:3]:
+                em = 108
+                w = text_width(ln, em)
+                if w > 1380:
+                    em = max(72, em * 1380 / w)
+                color = "red" if (highlight and highlight in ln) else "ink"
+                marks.append(text_mark(ln, 1520, y, em, color))
+                y += em * 1.5
+            focus = {"cx": 800, "cy": max(y - 300, 300), "zoom": 1.0} if not diagram_drawn or state else focus
+
+        steps_out.append({
+            "index": i,
+            "marks": marks,
+            "speechText": speech,
+            "speechAudio": "",
+            "speechDurationMs": int(len(speech) / 13.5 * 1000),
+            "wordTimings": [],
+            "focus": focus,
+        })
+
+    return {
+        "boardUuid": "live-" + hashlib.sha256(question.encode()).hexdigest()[:12],
+        "question": question,
+        "board": {"width": BOARD_W, "height": int(max(BOARD_H, y + 220))},
+        "steps": steps_out,
+    }
+
+
+def build_turn(question: str) -> dict:
+    key = hashlib.sha256(("turn:" + question.strip()).encode()).hexdigest()
+    if key in _turn_cache:
+        return _turn_cache[key]
+    chunks = sources.retrieve(question, k=5)
+    if not chunks:
+        raise ValueError("no source support for question")
+    gen = generate_steps(question, chunks)
+    problems = validate_steps(gen, chunks)
+    if problems:
+        # one regeneration attempt with the problems named
+        ctx = sources.context_text(chunks)
+        messages = [
+            {"role": "system", "content": GEN_PROMPT},
+            {"role": "user", "content": f"سؤال الطالب: {question}\n\nنص المصدر:\n{ctx}\n\n"
+                                        f"محاولتك السابقة رُفضت لهذه الأسباب: {'; '.join(problems)}. أعد كتابة JSON ملتزمًا بالمصدر حرفيًا."},
+        ]
+        raw = cf_client.chat_text(messages, strong=True, max_tokens=1800, temperature=0.2, cache=False)
+        gen = _extract_json(raw)
+        problems = validate_steps(gen, chunks)
+        if problems:
+            raise ValueError("generated steps failed validation: " + "; ".join(problems))
+    turn = layout_turn(question, gen)
+    turn["sourceIds"] = [c["id"] for c in chunks]
+    _turn_cache[key] = turn
+    return turn

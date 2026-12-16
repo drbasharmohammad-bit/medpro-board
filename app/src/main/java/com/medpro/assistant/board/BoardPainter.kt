@@ -1,0 +1,292 @@
+package com.medpro.assistant.board
+
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Board rendering — their BoardPainter / LiveInkPainter / BoardGrid / BoardPalette
+ * roles, in Compose. One painter serves the live board view, snapshot thumbnails,
+ * export, and the proof-video exporter, so what the doctor sees is one rendering.
+ */
+object BoardPalette {
+    val Paper = Color(0xFFF9F5EA)
+    val GridLine = Color(0xFFE7DFC9)
+    val Ink = Color(0xFF1A237E)
+    val PenHead = Color(0xFF6D1F2C)
+    val PenRing = Color(0xFFC2A14D)
+    // marker colors (their marker_blue/green/pink/yellow family)
+    val MarkerBlue = Color(0xFF1565C0)
+    val MarkerGreen = Color(0xFF2E7D32)
+    val MarkerPink = Color(0xFFC2185B)
+    val MarkerYellow = Color(0xFFF9A825)
+    val PenBlack = Color(0xFF212121)
+    val PenRed = Color(0xFFC62828)
+    val PenAmber = Color(0xFFB8860B)
+}
+
+/**
+ * Camera over the board surface (their BoardCamera): offset + scale + follow.
+ * Coordinates: board units -> screen px via scale, centered on (cx, cy).
+ */
+class BoardCamera(
+    var cx: Float = 800f,
+    var cy: Float = 600f,
+    var scale: Float = 0.5f,
+    var following: Boolean = true
+) {
+    private var targetCx = cx
+    private var targetCy = cy
+    private var targetScale = scale
+
+    fun setFocus(focus: BoardFocus, viewportW: Float, viewportH: Float, boardW: Float) {
+        // zoom 1.0 = board width fits viewport width
+        val base = viewportW / boardW
+        targetScale = base * focus.zoom
+        targetCx = focus.cx
+        targetCy = focus.cy
+        following = true
+    }
+
+    fun followPen(pen: BoardPoint, viewportW: Float, viewportH: Float) {
+        if (!following) return
+        // keep pen inside central 60% of viewport; move target only when it exits
+        val halfW = viewportW / scale / 2f
+        val halfH = viewportH / scale / 2f
+        val marginX = halfW * 0.55f
+        val marginY = halfH * 0.55f
+        if (pen.x < targetCx - marginX) targetCx = pen.x + marginX
+        if (pen.x > targetCx + marginX) targetCx = pen.x - marginX
+        if (pen.y < targetCy - marginY) targetCy = pen.y + marginY
+        if (pen.y > targetCy + marginY) targetCy = pen.y - marginY
+    }
+
+    fun panBy(dxScreen: Float, dyScreen: Float) {
+        following = false
+        cx -= dxScreen / scale
+        cy -= dyScreen / scale
+        targetCx = cx
+        targetCy = cy
+    }
+
+    fun zoomBy(factor: Float, viewportW: Float, boardW: Float) {
+        following = false
+        val base = viewportW / boardW
+        scale = (scale * factor).coerceIn(base * 0.35f, base * 3.5f)
+        targetScale = scale
+    }
+
+    /** Smooth step toward target (spring-ish lerp, frame-rate independent-ish). */
+    fun tick(dtMs: Long) {
+        val k = min(1f, dtMs / 90f)
+        cx += (targetCx - cx) * k
+        cy += (targetCy - cy) * k
+        scale += (targetScale - scale) * k
+    }
+
+    fun boardToScreen(p: BoardPoint, viewportW: Float, viewportH: Float): Offset =
+        Offset((p.x - cx) * scale + viewportW / 2f, (p.y - cy) * scale + viewportH / 2f)
+
+    fun screenToBoard(o: Offset, viewportW: Float, viewportH: Float): BoardPoint =
+        BoardPoint((o.x - viewportW / 2f) / scale + cx, (o.y - viewportH / 2f) / scale + cy)
+}
+
+/** Ink drawing with taper (their taper between minWidth/maxWidth — pen pressure feel). */
+object BoardInk {
+    fun strokeWidthAt(base: Float, speedFactor: Float): Float {
+        // faster pen -> thinner line, within [0.65, 1.15] of base
+        val f = (1.15f - 0.5f * speedFactor.coerceIn(0f, 1f))
+        return base * f
+    }
+}
+
+class BoardPainter {
+
+    fun drawBoard(
+        scope: DrawScope,
+        turn: BoardTurn?,
+        player: TurnPlayer?,
+        camera: BoardCamera,
+        studentInk: List<InkGroup>,
+        liveStudentStroke: InkStroke?,
+        viewportW: Float,
+        viewportH: Float,
+        drawGrid: Boolean = true
+    ) {
+        scope.drawRect(BoardPalette.Paper, size = scope.size)
+        if (drawGrid) drawGrid(scope, camera, viewportW, viewportH)
+        if (turn != null && player != null) {
+            drawTeacherInk(scope, turn, player, camera, viewportW, viewportH)
+        }
+        // student ink layer above teacher ink (their WhiteboardInkLayer separation)
+        for (group in studentInk) {
+            for (stroke in group.strokes) {
+                drawInkStroke(scope, stroke, camera, viewportW, viewportH)
+            }
+        }
+        liveStudentStroke?.let { drawInkStroke(scope, it, camera, viewportW, viewportH) }
+        // pen head
+        player?.currentPenPoint()?.let { pen ->
+            val o = camera.boardToScreen(pen, viewportW, viewportH)
+            scope.drawCircle(BoardPalette.PenRing, radius = 13f, center = o)
+            scope.drawCircle(BoardPalette.PenHead, radius = 8f, center = o)
+        }
+    }
+
+    private fun drawGrid(scope: DrawScope, camera: BoardCamera, vw: Float, vh: Float) {
+        val step = 80f
+        val topLeft = camera.screenToBoard(Offset(0f, 0f), vw, vh)
+        val bottomRight = camera.screenToBoard(Offset(vw, vh), vw, vh)
+        var x = (topLeft.x / step).toInt() * step
+        while (x <= bottomRight.x) {
+            val a = camera.boardToScreen(BoardPoint(x, topLeft.y), vw, vh)
+            val b = camera.boardToScreen(BoardPoint(x, bottomRight.y), vw, vh)
+            scope.drawLine(BoardPalette.GridLine, a, b, strokeWidth = 1f)
+            x += step
+        }
+        var y = (topLeft.y / step).toInt() * step
+        while (y <= bottomRight.y) {
+            val a = camera.boardToScreen(BoardPoint(topLeft.x, y), vw, vh)
+            val b = camera.boardToScreen(BoardPoint(bottomRight.x, y), vw, vh)
+            scope.drawLine(BoardPalette.GridLine, a, b, strokeWidth = 1f)
+            y += step
+        }
+    }
+
+    private fun drawTeacherInk(
+        scope: DrawScope,
+        turn: BoardTurn,
+        player: TurnPlayer,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        val steps = turn.timeline.steps
+        for (si in steps.indices) {
+            val step = steps[si]
+            when {
+                si < player.currentStepIndex -> drawStep(scope, step, 1f, camera, vw, vh)
+                si == player.currentStepIndex -> drawStep(scope, step, player.stepInkFraction(), camera, vw, vh)
+                else -> Unit
+            }
+        }
+    }
+
+    private fun drawStep(
+        scope: DrawScope,
+        step: BoardTimelineStep,
+        fraction: Float,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        if (fraction <= 0f) return
+        val total = step.totalInkLength
+        if (total <= 0f) return
+        var budget = total * fraction
+        for (mark in step.marks.sortedBy { it.order }) {
+            for (path in mark.paths) {
+                if (budget <= 0f) return
+                val len = path.length
+                if (budget >= len) {
+                    drawPath(scope, path.points, mark, camera, vw, vh, full = true)
+                    budget -= len
+                } else {
+                    val (_, partial) = path.partialAt(budget / len)
+                    drawPath(scope, partial, mark, camera, vw, vh, full = false)
+                    budget = 0f
+                }
+            }
+        }
+    }
+
+    private fun drawPath(
+        scope: DrawScope,
+        points: List<BoardPoint>,
+        mark: BoardMark,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float,
+        full: Boolean
+    ) {
+        if (points.size < 2) return
+        val path = Path()
+        val first = camera.boardToScreen(points[0], vw, vh)
+        path.moveTo(first.x, first.y)
+        for (i in 1 until points.size) {
+            val o = camera.boardToScreen(points[i], vw, vh)
+            path.lineTo(o.x, o.y)
+        }
+        val widthPx = max(1.5f, mark.thickness * camera.scale)
+        scope.drawPath(
+            path = path,
+            color = Color(mark.colorArgb),
+            style = Stroke(width = widthPx, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        )
+    }
+
+    private fun drawInkStroke(
+        scope: DrawScope,
+        stroke: InkStroke,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        if (stroke.points.size < 2) return
+        val path = Path()
+        val first = camera.boardToScreen(stroke.points[0], vw, vh)
+        path.moveTo(first.x, first.y)
+        for (i in 1 until stroke.points.size) {
+            val o = camera.boardToScreen(stroke.points[i], vw, vh)
+            path.lineTo(o.x, o.y)
+        }
+        scope.drawPath(
+            path = path,
+            color = Color(stroke.colorArgb),
+            style = Stroke(
+                width = max(1.5f, stroke.thickness * camera.scale),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+    }
+}
+
+/** Snapshot rendering (their InkSnapshotFrame): render board state to a bitmap. */
+fun renderBoardSnapshot(
+    turn: BoardTurn?,
+    player: TurnPlayer?,
+    studentInk: List<InkGroup>,
+    widthPx: Int,
+    heightPx: Int
+): androidx.compose.ui.graphics.ImageBitmap {
+    val bitmap = androidx.compose.ui.graphics.ImageBitmap(widthPx, heightPx)
+    val canvas = Canvas(bitmap)
+    val scope = androidx.compose.ui.graphics.drawscope.CanvasDrawScope()
+    val camera = BoardCamera()
+    if (turn != null) {
+        camera.cx = turn.boardWidth / 2f
+        camera.cy = turn.boardHeight / 2f
+        camera.scale = min(widthPx / turn.boardWidth, heightPx / turn.boardHeight)
+        camera.following = false
+    }
+    scope.draw(
+        androidx.compose.ui.unit.Density(1f),
+        androidx.compose.ui.unit.LayoutDirection.Ltr,
+        canvas,
+        androidx.compose.ui.geometry.Size(widthPx.toFloat(), heightPx.toFloat())
+    ) {
+        BoardPainter().drawBoard(
+            this, turn, player, camera, studentInk, null,
+            widthPx.toFloat(), heightPx.toFloat(), drawGrid = true
+        )
+    }
+    return bitmap
+}

@@ -1,0 +1,72 @@
+name: Build Med Pro Assistant
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.6.1'
+      - name: Build debug APK
+        run: gradle :app:assembleDebug -PBOARD_GATEWAY_URL=https://medpro-board-gateway.onrender.com --stacktrace
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: medpro-assistant-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+  proof-video:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: medpro-assistant-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run proof export on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: -no-snapshot -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          disable-animations: true
+          script: |
+            adb install -r apk/app-debug.apk
+            adb shell am start -n com.medpro.assistant/.MainActivity --ez export_proof true
+            for i in $(seq 1 90); do
+              sleep 5
+              if adb shell test -f /sdcard/Android/data/com.medpro.assistant/files/proof_board.mp4; then
+                size=$(adb shell stat -c %s /sdcard/Android/data/com.medpro.assistant/files/proof_board.mp4)
+                echo "proof file size: $size"
+                if [ "$size" -gt 100000 ]; then break; fi
+              fi
+              adb logcat -d -s ProofVideo:* | tail -5
+            done
+            adb pull /sdcard/Android/data/com.medpro.assistant/files/proof_board.mp4 proof_board.mp4
+            adb logcat -d -s ProofVideo:* > proof_log.txt || true
+            ls -la proof_board.mp4
+      - name: Upload proof video
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-video
+          path: |
+            proof_board.mp4
+            proof_log.txt

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MedProAssistant" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F7F2E7</item>
+        <item name="android:statusBarColor">#6D1F2C</item>
+        <item name="android:navigationBarColor">#6D1F2C</item>
+    </style>
+</resources>
