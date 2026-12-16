@@ -29,9 +29,12 @@ class MainActivity : ComponentActivity() {
         }
 
         // Proof-video export trigger (CI/emulator): --ez export_proof true
+        // Optional: --es turn_asset test_turn.json --es out_name test_board.mp4
         if (intent?.getBooleanExtra("export_proof", false) == true) {
+            val turnAsset = intent.getStringExtra("turn_asset") ?: "proof_turn.json"
+            val outName = intent.getStringExtra("out_name") ?: "proof_board.mp4"
             CoroutineScope(Dispatchers.Main).launch {
-                ProofVideoExporter.export(this@MainActivity)
+                ProofVideoExporter.export(this@MainActivity, turnAsset, outName)
                 finish()
             }
             return

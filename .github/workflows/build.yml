@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      turn_asset:
+        description: Turn asset to render (proof_turn.json / test_turn.json)
+        default: proof_turn.json
+      out_name:
+        description: Output mp4 name
+        default: proof_board.mp4
 
 jobs:
   build:
@@ -42,6 +49,9 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: Run proof export on emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TURN_ASSET: ${{ inputs.turn_asset || 'proof_turn.json' }}
+          OUT_NAME: ${{ inputs.out_name || 'proof_board.mp4' }}
         with:
           api-level: 34
           arch: x86_64
@@ -54,5 +64,5 @@ jobs:
         with:
           name: proof-video
           path: |
-            proof_board.mp4
+            *.mp4
             proof_log.txt

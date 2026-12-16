@@ -13,13 +13,15 @@ import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "handwriting"))
-from extract_strokes import load_font, word_strokes  # noqa: E402
+from strokes_v2 import load_font, word_strokes_v2  # noqa: E402
+from ink_timing import align_step, dynamics_for_path  # noqa: E402
 from diagram import diagram, line, arrow  # noqa: E402
 
 import cf_client
 import sources
 
-FONT = load_font()
+FONT_PATH = os.path.join(os.path.dirname(__file__), "handwriting", "Marhey-Medium.ttf")
+FONT = load_font(FONT_PATH)
 BOARD_W, BOARD_H = 1600, 2400
 COLORS = {"ink": "#1A237E", "red": "#C62828", "green": "#2E7D32", "amber": "#B8860B"}
 
@@ -29,7 +31,7 @@ _turn_cache: dict[str, dict] = {}
 
 def _word(w: str):
     if w not in _word_cache:
-        _word_cache[w] = word_strokes(FONT, w)
+        _word_cache[w] = word_strokes_v2(FONT, FONT_PATH, w)
     return _word_cache[w]
 
 
@@ -40,36 +42,45 @@ def text_mark(text: str, right_x: float, baseline_y: float, em: float,
     total = 0.0
     gap = em * 0.30
     for w in words:
-        strokes, bmp, baseline, pad, adv_px = _word(w)
-        scale = em / 600.0
+        strokes, baseline, pad, adv_px, _h = _word(w)
+        scale = em / 1200.0
         ww = adv_px * scale
-        data.append((strokes, baseline, pad, scale, ww))
+        data.append((w, strokes, baseline, pad, scale, ww))
         total += ww + gap
     total -= gap
     x_cursor = (BOARD_W + total) / 2 if align == "center" else right_x
     paths = []
-    for strokes, baseline, pad, scale, ww in data:
+    word_spans = []
+    for w, strokes, baseline, pad, scale, ww in data:
         x0 = x_cursor - ww
-        y0 = baseline_y - baseline * scale
+        # subtle human baseline jitter, deterministic per word
+        jitter = ((hash(w) % 13) - 6) / 6.0 * em * 0.012
+        y0 = baseline_y + jitter - baseline * scale
+        start_idx = len(paths)
         for s in strokes:
-            paths.append([[round(x0 + (px - pad) * scale, 1), round(y0 + py * scale, 1)] for px, py in s])
+            paths.append([[round(x0 + (p[0] - pad) * scale, 1),
+                           round(y0 + p[1] * scale, 1),
+                           round(max(1.2, p[2] * scale), 1),
+                           p[3]] for p in s])
+        word_spans.append({"word": w, "pathStart": start_idx, "pathEnd": len(paths)})
         x_cursor -= ww + gap
     return {"kind": "text", "text": text, "color": COLORS[color],
-            "thickness": round(em * 0.055, 1), "paths": paths}
+            "thickness": round(em * 0.055, 1), "paths": paths,
+            "wordSpans": word_spans}
 
 
 def text_width(text: str, em: float) -> float:
     total = 0.0
     gap = em * 0.30
     for w in text.split():
-        _, _, _, _, adv_px = _word(w)
-        total += adv_px * (em / 600.0) + gap
+        _, _, _, adv_px, _h = _word(w)
+        total += adv_px * (em / 1200.0) + gap
     return total - gap
 
 
 def path_mark(strokes, color="ink", thickness=8, kind="path"):
     return {"kind": kind, "color": COLORS[color], "thickness": thickness,
-            "paths": [[[round(x, 1), round(y, 1)] for x, y in s] for s in strokes]}
+            "paths": [dynamics_for_path(s, thickness) for s in strokes]}
 
 
 def arrow_mark(p0, p1, color="ink", thickness=7, head=28):
@@ -199,12 +210,14 @@ def layout_turn(question: str, gen: dict) -> dict:
                 y += em * 1.5
             focus = {"cx": 800, "cy": max(y - 300, 300), "zoom": 1.0} if not diagram_drawn or state else focus
 
+        duration_ms = int(len(speech) / 13.5 * 1000)
+        align_step(marks, [], duration_ms)
         steps_out.append({
             "index": i,
             "marks": marks,
             "speechText": speech,
             "speechAudio": "",
-            "speechDurationMs": int(len(speech) / 13.5 * 1000),
+            "speechDurationMs": duration_ms,
             "wordTimings": [],
             "focus": focus,
         })

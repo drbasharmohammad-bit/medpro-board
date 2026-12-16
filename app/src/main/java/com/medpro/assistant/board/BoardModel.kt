@@ -15,7 +15,11 @@ data class BoardPoint(
     val y: Float,
     val pressure: Float = 0.5f,
     val velocity: Float = 0f,
-    val timestampMs: Long = 0L
+    val timestampMs: Long = 0L,
+    /** Ink width at this point (board units); 0 = legacy uniform width. */
+    val w: Float = 0f,
+    /** Step-relative time (ms) when the pen reaches this point; -1 = legacy. */
+    val t: Long = -1L
 )
 
 data class BoardPath(val points: List<BoardPoint>) {
@@ -28,6 +32,39 @@ data class BoardPath(val points: List<BoardPoint>) {
         }
         sum
     }
+
+    val isTimed: Boolean get() = points.isNotEmpty() && points[0].t >= 0
+    val startMs: Long get() = if (points.isEmpty()) 0 else points.first().t
+    val endMs: Long get() = if (points.isEmpty()) 0 else points.last().t
+
+    /** Visible points at [tMs] (step-relative), head interpolated. Empty before start. */
+    fun visibleByTime(tMs: Long): List<BoardPoint> {
+        if (points.isEmpty() || tMs < points[0].t) return emptyList()
+        if (tMs >= points.last().t) return points
+        val out = ArrayList<BoardPoint>(points.size)
+        for (i in points.indices) {
+            val p = points[i]
+            if (p.t <= tMs) {
+                out.add(p)
+            } else {
+                val prev = points[i - 1]
+                val span = (p.t - prev.t).coerceAtLeast(1)
+                val r = (tMs - prev.t).toFloat() / span
+                out.add(
+                    BoardPoint(
+                        prev.x + (p.x - prev.x) * r,
+                        prev.y + (p.y - prev.y) * r,
+                        w = prev.w + (p.w - prev.w) * r,
+                        t = tMs
+                    )
+                )
+                break
+            }
+        }
+        return out
+    }
+
+    fun pointAtTime(tMs: Long): BoardPoint? = visibleByTime(tMs).lastOrNull()
 
     /** Point at [fraction] of arc length, plus the partial polyline up to it. */
     fun partialAt(fraction: Float): Pair<BoardPoint, List<BoardPoint>> {
@@ -199,7 +236,12 @@ object BoardJson {
                 val el = ptsArr.get(j)
                 when (el) {
                     is JSONArray -> pts.add(
-                        BoardPoint(el.optDouble(0).toFloat(), el.optDouble(1).toFloat())
+                        if (el.length() >= 4) BoardPoint(
+                            el.optDouble(0).toFloat(), el.optDouble(1).toFloat(),
+                            w = el.optDouble(2).toFloat(), t = el.optLong(3)
+                        ) else BoardPoint(
+                            el.optDouble(0).toFloat(), el.optDouble(1).toFloat()
+                        )
                     )
                     is JSONObject -> pts.add(
                         BoardPoint(
@@ -207,7 +249,9 @@ object BoardJson {
                             el.optDouble("y").toFloat(),
                             el.optDouble("pressure", 0.5).toFloat(),
                             el.optDouble("velocity").toFloat(),
-                            el.optLong("timestamp")
+                            el.optLong("timestamp"),
+                            w = el.optDouble("w").toFloat(),
+                            t = el.optLong("t", -1)
                         )
                     )
                 }
@@ -257,7 +301,14 @@ object BoardJson {
                 for (p in m.paths) {
                     val pts = JSONArray()
                     for (pt in p.points) {
-                        pts.put(JSONArray().put(pt.x.toDouble()).put(pt.y.toDouble()))
+                        if (pt.t >= 0) {
+                            pts.put(
+                                JSONArray().put(pt.x.toDouble()).put(pt.y.toDouble())
+                                    .put(pt.w.toDouble()).put(pt.t)
+                            )
+                        } else {
+                            pts.put(JSONArray().put(pt.x.toDouble()).put(pt.y.toDouble()))
+                        }
                     }
                     paths.put(pts)
                 }

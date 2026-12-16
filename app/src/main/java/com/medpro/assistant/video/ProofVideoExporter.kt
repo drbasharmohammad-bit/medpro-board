@@ -25,16 +25,20 @@ object ProofVideoExporter {
     private const val H = 1280
     private const val FPS = 24
 
-    suspend fun export(context: Context): File = withContext(Dispatchers.Default) {
-        val json = context.assets.open("proof_turn.json").bufferedReader().readText()
+    suspend fun export(
+        context: Context,
+        turnAsset: String = "proof_turn.json",
+        outName: String = "proof_board.mp4"
+    ): File = withContext(Dispatchers.Default) {
+        val json = context.assets.open(turnAsset).bufferedReader().readText()
         val turn = BoardJson.parseTurn(json)
         val player = TurnPlayer(SilentSpeechOutput())
         player.load(turn)
         val totalMs = player.totalDurationMs()
         Log.i(TAG, "turn ${turn.boardUuid} steps=${turn.timeline.steps.size} totalMs=$totalMs")
 
-        val outFile = File(context.getExternalFilesDir(null), "proof_board.mp4")
-        val tmpFile = File(context.getExternalFilesDir(null), "proof_board.tmp.mp4")
+        val outFile = File(context.getExternalFilesDir(null), outName)
+        val tmpFile = File(context.getExternalFilesDir(null), "$outName.tmp.mp4")
         val muxer = MediaMuxer(tmpFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
         // ---- video encoder (surface input) ----
@@ -166,7 +170,7 @@ object ProofVideoExporter {
             }
             // simulate playback state so painter draws partial step + pen
             player.forcePlayingForExport()
-            player.currentPenPoint()?.let { camera.followPen(it, W.toFloat(), H.toFloat()) }
+            player.currentPenState()?.let { camera.followPen(it.point, W.toFloat(), H.toFloat()) }
             camera.tick(1000L / FPS)
 
             val img = renderFrame(painter, turn, player, camera)

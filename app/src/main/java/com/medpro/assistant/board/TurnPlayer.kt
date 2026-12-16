@@ -136,9 +136,62 @@ class TurnPlayer(
         return (stepElapsedMs / dur).coerceIn(0f, 1f)
     }
 
-    /** Current pen position (board units) or null when no ink is mid-flight. */
-    fun currentPenPoint(): BoardPoint? {
+    /** Step-relative ink clock (ms) — drives time-based ink reveal. */
+    fun inkTimeMs(): Long = stepElapsedMs.toLong()
+
+    data class PenState(val point: BoardPoint, val lifting: Boolean)
+
+    private var timedPathsCache: Pair<Int, List<BoardPath>>? = null
+
+    private fun timedPaths(step: BoardTimelineStep): List<BoardPath> {
+        timedPathsCache?.let { if (it.first == step.index) return it.second }
+        val paths = step.marks.sortedBy { it.order }.flatMap { it.paths }
+            .filter { it.isTimed }
+        timedPathsCache = step.index to paths
+        return paths
+    }
+
+    fun stepIsTimed(step: BoardTimelineStep): Boolean = timedPaths(step).isNotEmpty()
+
+    /**
+     * Current pen state for timed ink: writing inside a stroke, or travelling
+     * (lifted, slight arc) between strokes. Null before the step's first ink
+     * or after its last stroke ends.
+     */
+    fun currentPenState(): PenState? {
         if (state != PlayerState.PLAYING && state != PlayerState.PAUSED) return null
+        val step = currentStep() ?: return null
+        val paths = timedPaths(step)
+        if (paths.isEmpty()) return currentPenPointLegacy()?.let { PenState(it, false) }
+        val now = inkTimeMs()
+        var prev: BoardPath? = null
+        for (path in paths) {
+            when {
+                now < path.startMs -> {
+                    val from = prev?.points?.lastOrNull() ?: return null
+                    val to = path.points.first()
+                    val span = (path.startMs - from.t).coerceAtLeast(1)
+                    val r = ((now - from.t).toFloat() / span).coerceIn(0f, 1f)
+                    val e = r * r * (3 - 2 * r)
+                    val bulge = kotlin.math.sin(r * Math.PI).toFloat() * 16f
+                    return PenState(
+                        BoardPoint(
+                            from.x + (to.x - from.x) * e,
+                            from.y + (to.y - from.y) * e - bulge
+                        ), lifting = true
+                    )
+                }
+                now <= path.endMs -> return path.pointAtTime(now)?.let { PenState(it, false) }
+                else -> prev = path
+            }
+        }
+        return null
+    }
+
+    /** Current pen position (board units) or null when no ink is mid-flight. */
+    fun currentPenPoint(): BoardPoint? = currentPenState()?.point
+
+    private fun currentPenPointLegacy(): BoardPoint? {
         val step = currentStep() ?: return null
         val fraction = stepInkFraction()
         if (fraction >= 1f) return null

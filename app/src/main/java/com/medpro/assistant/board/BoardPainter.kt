@@ -132,11 +132,12 @@ class BoardPainter {
             }
         }
         liveStudentStroke?.let { drawInkStroke(scope, it, camera, viewportW, viewportH) }
-        // pen head
-        player?.currentPenPoint()?.let { pen ->
-            val o = camera.boardToScreen(pen, viewportW, viewportH)
-            scope.drawCircle(BoardPalette.PenRing, radius = 13f, center = o)
-            scope.drawCircle(BoardPalette.PenHead, radius = 8f, center = o)
+        // pen head (smaller while lifted between strokes)
+        player?.currentPenState()?.let { penState ->
+            val o = camera.boardToScreen(penState.point, viewportW, viewportH)
+            val ringR = if (penState.lifting) 9f else 13f
+            scope.drawCircle(BoardPalette.PenRing, radius = ringR, center = o)
+            scope.drawCircle(BoardPalette.PenHead, radius = ringR * 0.62f, center = o)
         }
     }
 
@@ -172,11 +173,96 @@ class BoardPainter {
         for (si in steps.indices) {
             val step = steps[si]
             when {
-                si < player.currentStepIndex -> drawStep(scope, step, 1f, camera, vw, vh)
-                si == player.currentStepIndex -> drawStep(scope, step, player.stepInkFraction(), camera, vw, vh)
+                si < player.currentStepIndex -> drawStepFull(scope, step, camera, vw, vh)
+                si == player.currentStepIndex -> {
+                    if (player.stepIsTimed(step)) {
+                        drawStepTimed(scope, step, player.inkTimeMs(), camera, vw, vh)
+                    } else {
+                        drawStep(scope, step, player.stepInkFraction(), camera, vw, vh)
+                    }
+                }
                 else -> Unit
             }
         }
+    }
+
+    private fun drawStepFull(
+        scope: DrawScope,
+        step: BoardTimelineStep,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        for (mark in step.marks.sortedBy { it.order }) {
+            for (path in mark.paths) {
+                if (path.isTimed) drawTimedPath(scope, path.points, mark, camera, vw, vh)
+                else drawPath(scope, path.points, mark, camera, vw, vh, full = true)
+            }
+        }
+    }
+
+    private fun drawStepTimed(
+        scope: DrawScope,
+        step: BoardTimelineStep,
+        nowMs: Long,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        for (mark in step.marks.sortedBy { it.order }) {
+            for (path in mark.paths) {
+                if (!path.isTimed) continue
+                val vis = path.visibleByTime(nowMs)
+                if (vis.isNotEmpty()) drawTimedPath(scope, vis, mark, camera, vw, vh)
+            }
+        }
+    }
+
+    /**
+     * Variable-width ink by segment stamps (quad + vertex circles) — the
+     * per-point width carries the font ductus, speed taper and liftoff taper
+     * baked by the stroke generator (their taper/minWidth/maxWidth model).
+     */
+    private fun drawTimedPath(
+        scope: DrawScope,
+        points: List<BoardPoint>,
+        mark: BoardMark,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float
+    ) {
+        if (points.isEmpty()) return
+        val color = Color(mark.colorArgb)
+        val scale = camera.scale
+        if (points.size == 1) {
+            val o = camera.boardToScreen(points[0], vw, vh)
+            scope.drawCircle(color, radius = max(1f, points[0].w * scale / 2f), center = o)
+            return
+        }
+        val quad = Path()
+        for (i in 1 until points.size) {
+            val a = points[i - 1]
+            val b = points[i]
+            val oa = camera.boardToScreen(a, vw, vh)
+            val ob = camera.boardToScreen(b, vw, vh)
+            val dx = ob.x - oa.x
+            val dy = ob.y - oa.y
+            val len = kotlin.math.hypot(dx, dy).coerceAtLeast(0.001f)
+            val nx = -dy / len
+            val ny = dx / len
+            val wa = max(0.8f, a.w * scale) / 2f
+            val wb = max(0.8f, b.w * scale) / 2f
+            quad.reset()
+            quad.moveTo(oa.x + nx * wa, oa.y + ny * wa)
+            quad.lineTo(ob.x + nx * wb, ob.y + ny * wb)
+            quad.lineTo(ob.x - nx * wb, ob.y - ny * wb)
+            quad.lineTo(oa.x - nx * wa, oa.y - ny * wa)
+            quad.close()
+            scope.drawPath(quad, color)
+            scope.drawCircle(color, radius = wb, center = ob)
+        }
+        val first = camera.boardToScreen(points[0], vw, vh)
+        scope.drawCircle(color, radius = max(0.8f, points[0].w * scale) / 2f, center = first)
     }
 
     private fun drawStep(
