@@ -67,6 +67,19 @@ def _norm_word(w: str) -> str:
     return re.sub(r"[^\w\u0621-\u064A]", "", w).strip()
 
 
+def _word_variants(w: str):
+    """Match variants: bare, without leading ال, without leading و."""
+    base = _norm_word(w)
+    out = {base}
+    if base.startswith("ال") and len(base) > 3:
+        out.add(base[2:])
+    if base.startswith("و") and len(base) > 3:
+        out.add(base[1:])
+        if base[1:].startswith("ال") and len(base) > 5:
+            out.add(base[3:])
+    return out
+
+
 def _unit_natural_ms(paths):
     ts = [p[3] for path in paths for p in path if len(p) >= 4]
     return (max(ts) - min(ts)) if ts else 0.0
@@ -100,17 +113,16 @@ def align_step(marks, word_timings, duration_ms):
     if not units:
         return marks
 
-    # Match text units to spoken words sequentially.
-    speech_words = [(_norm_word(w.get("word", "")), w) for w in (word_timings or [])]
+    # Match text units to spoken words sequentially (anchors).
+    speech_words = [(w, _word_variants(w.get("word", ""))) for w in (word_timings or [])]
     si = 0
     for u in units:
         u["win"] = None
         if u["word"]:
-            target = _norm_word(u["word"])
-            # search forward from si (allow skipping unmatched spoken words)
+            variants = _word_variants(u["word"])
             for j in range(si, min(len(speech_words), si + 6)):
-                if speech_words[j][0] == target:
-                    w = speech_words[j][1]
+                if variants & speech_words[j][1]:
+                    w = speech_words[j][0]
                     u["win"] = (float(w["startMs"]), float(w["endMs"]))
                     si = j + 1
                     break
@@ -118,51 +130,83 @@ def align_step(marks, word_timings, duration_ms):
     total_natural = sum(max(u["natural"], 120.0) for u in units)
     if duration_ms <= 0:
         duration_ms = int(total_natural * 1.15) + 300
+    limit = duration_ms - 100.0
 
-    cursor = 0.0
-    prev_end_point = None
-    for u in units:
+    # Anchors pin matched words to their spoken windows. Unmatched units
+    # share the gaps between anchors proportionally to natural duration
+    # (compressed as needed) so word-sync never drifts.
+    anchors = [(i, u) for i, u in enumerate(units) if u["win"]]
+    starts = {}
+    ends = {}
+    for k, (i, u) in enumerate(anchors):
+        w0, w1 = u["win"]
+        start = max(0.0, w0 - 30.0)
+        end = w1 + 140.0
         natural = max(u["natural"], 120.0)
-        if u["win"]:
-            w0, w1 = u["win"]
-            start = max(cursor, w0 - 30.0)
-            end = w1 + 160.0
-            # avoid over-compression: writing may spill past the spoken word
-            min_dur = natural * 0.42
-            if end - start < min_dur:
-                end = start + min_dur
-        else:
-            start = cursor
-            end = start + natural
-        # pen lift travel from previous unit end
+        min_dur = natural * 0.30
+        if end - start < min_dur:
+            end = start + min_dur
+        if k + 1 < len(anchors):
+            next_start = max(0.0, anchors[k + 1][1]["win"][0] - 30.0)
+            end = min(end, next_start - 40.0)
+            end = max(end, start + 150.0)
+        starts[i] = start
+        ends[i] = min(end, limit)
+
+    def fill_gap(idxs, gap_start, gap_end):
+        if not idxs:
+            return
+        gap_end = max(gap_end, gap_start + 60.0 * len(idxs))
+        naturals = [max(units[i]["natural"], 120.0) for i in idxs]
+        total = sum(naturals)
+        cursor = gap_start
+        for n_i, i in enumerate(idxs):
+            share = (gap_end - gap_start) * (naturals[n_i] / total)
+            starts[i] = cursor
+            ends[i] = cursor + share
+            cursor += share
+
+    if anchors:
+        first_i = anchors[0][0]
+        fill_gap(list(range(0, first_i)), 0.0, starts[first_i] - 30.0)
+        for k in range(len(anchors)):
+            i = anchors[k][0]
+            nxt = anchors[k + 1][0] if k + 1 < len(anchors) else len(units)
+            gap_idxs = list(range(i + 1, nxt))
+            if k + 1 < len(anchors):
+                fill_gap(gap_idxs, ends[i] + 30.0, starts[nxt] - 30.0)
+            else:
+                # tail: natural pace, compressed only if it overruns the step
+                avail = max(limit - (ends[i] + 30.0), 0.0)
+                need = sum(max(units[j]["natural"], 120.0) for j in gap_idxs)
+                fill_gap(gap_idxs, ends[i] + 30.0,
+                         ends[i] + 30.0 + min(need, avail) if avail > 0 else ends[i] + 30.0 + need)
+    else:
+        fill_gap(list(range(len(units))), 0.0, min(total_natural, limit))
+
+    # Bake times (profile shape preserved per unit). Lift travel is absorbed
+    # into each unit's window start so anchors hold.
+    prev_end_point = None
+    prev_end = 0.0
+    for i, u in enumerate(units):
+        start = starts.get(i, prev_end)
+        end = max(ends.get(i, start + 150.0), start + 60.0)
         first_pt = u["paths"][0][0]
         if prev_end_point is not None:
             d = math.hypot(first_pt[0] - prev_end_point[0], first_pt[1] - prev_end_point[1])
             lift = lift_ms(d, DIAGRAM_MEAN_SPEED)
-            if start < cursor + lift:
-                shift = (cursor + lift) - start
-                start += shift
-                end += shift
-        # remap unit times into [start, end] preserving profile shape
+            if start < prev_end + lift and not u["win"]:
+                start = prev_end + lift
+                end = max(end, start + 60.0)
+        natural = max(u["natural"], 120.0)
         t0 = min(p[3] for path in u["paths"] for p in path)
-        span = max(end - start, 1.0)
-        scale = span / natural if natural > 0 else 1.0
+        scale = (end - start) / natural
         for path in u["paths"]:
             for p in path:
                 p[3] = round(start + (p[3] - t0) * scale, 1)
         last_pt = u["paths"][-1][-1]
         prev_end_point = (last_pt[0], last_pt[1])
-        cursor = end + (70.0 if u["word"] else 35.0)
-
-    # If we overran the speech duration, compress globally (keeps sync shape).
-    end_max = max(p[3] for u in units for path in u["paths"] for p in path)
-    limit = duration_ms - 120.0
-    if end_max > limit and end_max > 0:
-        f = limit / end_max
-        for u in units:
-            for path in u["paths"]:
-                for p in path:
-                    p[3] = round(p[3] * f, 1)
+        prev_end = end
 
     for mark in marks:
         mark.pop("wordSpans", None)
