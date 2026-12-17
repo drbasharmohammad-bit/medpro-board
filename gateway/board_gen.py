@@ -290,7 +290,7 @@ def build_turn(question: str) -> dict:
         return _turn_cache[key]
     # Relevance gate: no genuine topic coverage -> instant clean refusal,
     # never generation from nearest-but-foreign chunks.
-    rel = sources.assess_relevance(question, k=5)
+    rel = sources.assess_relevance(question, k=6)
     if not rel["ok"]:
         turn = refusal_turn(question)
         _turn_cache[key] = turn

@@ -140,10 +140,21 @@ def assess_relevance(query: str, k: int = 5) -> dict:
     foreign = terms - matched
     total_w = sum(_idf_of(t) for t in terms)
     coverage = sum(_idf_of(t) for t in matched) / total_w if total_w else 0.0
-    scored = sorted(
-        corpus,
-        key=lambda c: (-len(terms & c["_topic_stems"]), -_chunk_coverage(terms, c)),
-    )
+    def _score(c: dict) -> float:
+        s = _chunk_coverage(terms, c) + 0.15 * len(terms & c["_topic_stems"])
+        # A chunk dominated by a different valve than the question's is
+        # a confusion risk (aortic text for a mitral question): demote it.
+        valve_stems = {"تاج", "ابهر", "اورط", "شرف"}
+        q_valves = terms & valve_stems
+        if q_valves:
+            counts = Counter(_stem_list(c["text"]))
+            foreign_n = sum(counts.get(v, 0) for v in valve_stems - q_valves)
+            own_n = sum(counts.get(v, 0) for v in q_valves)
+            if foreign_n > own_n:
+                s -= 0.25
+        return s
+
+    scored = sorted(corpus, key=lambda c: -_score(c))
     best_cov = _chunk_coverage(terms, scored[0]) if scored else 0.0
     # Anchor: a chunk whose declared topic matches the question and which
     # itself covers the question well, or any chunk covering it almost
@@ -194,9 +205,12 @@ def retrieve(query: str, k: int = 5) -> list[dict]:
 
 
 def context_text(chunks: list[dict], max_chars: int = 4500) -> str:
+    # Arabic source chunks first: the model grounds Arabic answers in
+    # Arabic text far more reliably than in English course text.
+    ordered = sorted(chunks, key=lambda c: 1 if c["id"].startswith("davidson:") else 0)
     parts = []
     total = 0
-    for c in chunks:
+    for c in ordered:
         t = f"[{c['id']}] {c['text']}"
         if total + len(t) > max_chars:
             break
@@ -255,6 +269,13 @@ def topic_consistency(question: str, texts: list[str]) -> list[str]:
         s_stems = set(_stem_list(sent))
         if foreign_q and (s_stems & foreign_q) and (s_stems & foreign_topics):
             problems.append("foreign topic linkage in generated text")
+            break
+        # Valve confusion: a sentence tying the question's valve to a
+        # different valve (e.g. mitral «also known as aortic») is mixing.
+        valve_stems = {"تاج", "ابهر", "اورط", "شرف"}
+        q_valves = terms & valve_stems
+        if q_valves and (s_stems & q_valves) and (s_stems & (valve_stems - q_valves)):
+            problems.append("valve confusion in generated text")
             break
 
     q_hits = sum(gen_counts.get(t, 0) for t in terms)

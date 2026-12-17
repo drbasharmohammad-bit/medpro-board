@@ -37,7 +37,7 @@ def _warm_refusal_strokes():
 
 CHAT_SYSTEM = """أنت مساعد ميد برو الطبي لطلاب الطب. أجب بالعربية الفصحى البسيطة اعتمادًا على نص المصدر المرفق فقط.
 إن لم تجد الجواب في المصدر قل صراحة إن المعلومة غير موجودة في مراجعنا. لا تخترع جرعات أو أرقامًا غير موجودة في المصدر.
-التزم بمصطلحات المصدر كما هي حرفيًا: لا تذكر أسماء بديلة أو مرادفات أو مساواة بين مرضين غير موجودة في المصدر، ولا تربط موضوع السؤال بأي موضوع آخر.
+التزم بمصطلحات المصدر كما هي حرفيًا: لا تذكر أسماء بديلة أو مرادفات أو مساواة بين مرضين غير موجودة في المصدر، ولا تربط موضوع السؤال بأي موضوع آخر. الصمام التاجي غير الصمام الأبهري — لا تخلط بين الصمامات أبدًا.
 اكتب بالعربية فقط. اختصر الجواب ما لم يُطلب التفصيل."""
 
 
@@ -131,7 +131,7 @@ def _chat_topic_query(messages: list[dict]) -> str:
 @app.post("/chat")
 def chat(body: ChatIn):
     query = _chat_topic_query(body.messages)
-    rel = sources.assess_relevance(query, k=5)
+    rel = sources.assess_relevance(query, k=6)
     if not rel["ok"]:
         return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
     chunks = rel["chunks"]
@@ -147,8 +147,12 @@ def chat(body: ChatIn):
         return probs
 
     reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.2)
-    if _reply_problems(reply):
-        reply = cf_client.chat_text(messages, strong=True, max_tokens=900,
+    problems = _reply_problems(reply)
+    if problems:
+        retry = messages + [{"role": "system", "content":
+            f"جوابك السابق رُفض لهذه الأسباب: {'; '.join(problems)}. "
+            "أعد الجواب ملتزمًا بالمصدر حرفيًا وبمصطلحاته فقط، بلا أي اسم بديل أو ربط بموضوع آخر."}]
+        reply = cf_client.chat_text(retry, strong=True, max_tokens=900,
                                     temperature=0.15, cache=False)
         if _reply_problems(reply):
             return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
