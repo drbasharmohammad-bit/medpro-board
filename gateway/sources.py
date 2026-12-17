@@ -452,7 +452,11 @@ def topic_consistency(question: str, texts: list[str], chunks: list[dict] | None
         relational = bool(s_ids & relational_ids)
         if relational:
             # Foreign disease phrase asserted about the question's topic.
-            if any(len(s_ids & fp) >= 2 for fp in foreign_phrases):
+            # The matched stems must include a distinctive one: generic
+            # heading fragments from books (e.g. «يمكن أن يحدث») are not
+            # disease phrases and must not block clean lessons.
+            if any(len(s_ids & fp) >= 2 and any(_distinctive(t) for t in (s_ids & fp))
+                   for fp in foreign_phrases):
                 problems.append("foreign topic linkage in generated text")
                 break
             if valve_stem in s_ids and (s_ids & (valve_ids | valve_disease)) and not (s_ids & valve_ids & src_ids):
