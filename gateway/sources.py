@@ -419,7 +419,7 @@ def topic_consistency(question: str, texts: list[str], chunks: list[dict] | None
             foreign_by_subject[subj] = f
 
     joined = "\n".join(texts)
-    if re.search(r"[一-鿿぀-ヿ가-힯Ḁ-ỿ]", joined):
+    if re.search(r"[一-鿿぀-ヿ가-힯Ḁ-ỿЀ-ӿ԰-֏֐-׿Ͱ-Ͽ]", joined):
         problems.append("foreign script in generated text")
     for w in re.findall(r"[A-Za-z]{4,}", joined):
         if not w.isupper() and w not in _LATIN_OK:
