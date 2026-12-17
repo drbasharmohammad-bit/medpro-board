@@ -262,6 +262,8 @@ def topic_consistency(question: str, texts: list[str]) -> list[str]:
     foreign_q = {t for t in terms if _df.get(t, 0) == 0}
     foreign_topics = _foreign_topic_stems(terms)
     joined = "\n".join(texts)
+    if re.search(r"[一-鿿぀-ヿ가-힯Ḁ-ỿ]", joined):
+        problems.append("foreign script in generated text")
     gen_stems = _stem_list(joined)
     gen_counts = Counter(gen_stems)
 

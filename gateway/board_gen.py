@@ -192,7 +192,7 @@ def validate_steps(gen: dict, chunks: list[dict], question: str = "") -> list[st
         # (step 0 is the title/intro — its phrasing is presentational, exempt)
         if i > 0:
             score = sources.support_score(speech + " " + " ".join(map(str, board)), chunks)
-            if score < 0.32:
+            if score < 0.38:
                 problems.append(f"step {i}: weak source support {score:.2f}")
     if question:
         problems.extend(sources.topic_consistency(question, _gen_texts(gen)))
@@ -342,7 +342,7 @@ def build_turn(question: str) -> dict:
             for i, s in enumerate(gen["steps"][1:], start=1):
                 score = sources.support_score(
                     (s.get("speechText") or "") + " " + " ".join(map(str, s.get("boardText") or [])), chunks)
-                if score >= 0.30:
+                if score >= 0.34:
                     kept.append(s)
             candidate = dict(gen, steps=kept)
             if len(kept) >= 5 and not sources.topic_consistency(question, _gen_texts(candidate)):
