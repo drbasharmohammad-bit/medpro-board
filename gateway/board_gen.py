@@ -114,18 +114,31 @@ def _extract_json(text: str) -> dict:
     return json.loads(m.group(0))
 
 
-def generate_steps(question: str, chunks: list[dict]) -> dict:
+def generate_steps(question: str, chunks: list[dict], strong: bool = False) -> dict:
     ctx = sources.context_text(chunks)
     messages = [
         {"role": "system", "content": GEN_PROMPT},
         {"role": "user", "content": f"سؤال الطالب: {question}\n\nنص المصدر:\n{ctx}"},
     ]
-    raw = cf_client.chat_text(messages, strong=True, max_tokens=1800, temperature=0.25)
+    raw = cf_client.chat_text(messages, strong=strong, max_tokens=1500, temperature=0.25)
     return _extract_json(raw)
 
 
-def validate_steps(gen: dict, chunks: list[dict]) -> list[str]:
-    """Returns list of problems; empty = valid."""
+def _gen_texts(gen: dict) -> list[str]:
+    texts = [(gen.get("title") or "").strip()]
+    for s in gen.get("steps") or []:
+        texts.append((s.get("speechText") or "").strip())
+        texts.extend(str(b).strip() for b in (s.get("boardText") or []))
+    return [t for t in texts if t]
+
+
+def validate_steps(gen: dict, chunks: list[dict], question: str = "") -> list[str]:
+    """Returns list of problems; empty = valid.
+
+    Structure + per-step source support + topic consistency over the
+    spoken text and board text alike (a generated sentence tying the
+    question's topic to a foreign topic is rejected here).
+    """
     problems = []
     steps = gen.get("steps")
     if not isinstance(steps, list) or not (4 <= len(steps) <= 10):
@@ -143,7 +156,32 @@ def validate_steps(gen: dict, chunks: list[dict]) -> list[str]:
             score = sources.support_score(speech + " " + " ".join(map(str, board)), chunks)
             if score < 0.32:
                 problems.append(f"step {i}: weak source support {score:.2f}")
+    if question:
+        problems.extend(sources.topic_consistency(question, _gen_texts(gen)))
     return problems
+
+
+def refusal_turn(question: str) -> dict:
+    """Clean, instant refusal in the exact turn shape the app parses."""
+    scope = "، ".join(sources.scope_topics())
+    gen = {
+        "title": "خارج مصادري الحالية",
+        "steps": [
+            {
+                "speechText": "سؤالك عن موضوع خارج مصادري الحالية، فلن أشرحه حتى لا أخلط بين المواضيع.",
+                "boardText": ["خارج مصادري الحالية"],
+            },
+            {
+                "speechText": f"مصادري الحالية تغطي: {scope}. اسألني عن أحد هذه المواضيع، أو انتظر توسعة المصادر.",
+                "boardText": ["مصادري الحالية", "القلب والصمامات فقط"],
+            },
+        ],
+    }
+    turn = layout_turn(question, gen)
+    turn["sourceIds"] = []
+    turn["refused"] = True
+    turn["refusalReason"] = "out_of_scope"
+    return turn
 
 
 # ---------------- layout ----------------
@@ -234,22 +272,28 @@ def build_turn(question: str) -> dict:
     key = hashlib.sha256(("turn:" + question.strip()).encode()).hexdigest()
     if key in _turn_cache:
         return _turn_cache[key]
-    chunks = sources.retrieve(question, k=5)
-    if not chunks:
-        raise ValueError("no source support for question")
-    gen = generate_steps(question, chunks)
-    problems = validate_steps(gen, chunks)
+    # Relevance gate: no genuine topic coverage -> instant clean refusal,
+    # never generation from nearest-but-foreign chunks.
+    rel = sources.assess_relevance(question, k=5)
+    if not rel["ok"]:
+        turn = refusal_turn(question)
+        _turn_cache[key] = turn
+        return turn
+    chunks = rel["chunks"]
+    # Fast model first; the validator (structure + support + topic
+    # consistency) decides, and the strong model is the fallback.
+    gen = generate_steps(question, chunks, strong=False)
+    problems = validate_steps(gen, chunks, question)
     if problems:
-        # one regeneration attempt with the problems named
         ctx = sources.context_text(chunks)
         messages = [
             {"role": "system", "content": GEN_PROMPT},
             {"role": "user", "content": f"سؤال الطالب: {question}\n\nنص المصدر:\n{ctx}\n\n"
-                                        f"محاولتك السابقة رُفضت لهذه الأسباب: {'; '.join(problems)}. أعد كتابة JSON ملتزمًا بالمصدر حرفيًا."},
+                                        f"محاولتك السابقة رُفضت لهذه الأسباب: {'; '.join(problems)}. أعد كتابة JSON ملتزمًا بالمصدر حرفيًا وبموضوع السؤال وحده."},
         ]
-        raw = cf_client.chat_text(messages, strong=True, max_tokens=1800, temperature=0.2, cache=False)
+        raw = cf_client.chat_text(messages, strong=True, max_tokens=1500, temperature=0.2, cache=False)
         gen = _extract_json(raw)
-        problems = validate_steps(gen, chunks)
+        problems = validate_steps(gen, chunks, question)
         if problems:
             # last resort: drop unsupported steps (keep title + supported core)
             kept = [gen["steps"][0]]
@@ -258,10 +302,14 @@ def build_turn(question: str) -> dict:
                     (s.get("speechText") or "") + " " + " ".join(map(str, s.get("boardText") or [])), chunks)
                 if score >= 0.30:
                     kept.append(s)
-            if len(kept) >= 5:
-                gen["steps"] = kept
+            candidate = dict(gen, steps=kept)
+            if len(kept) >= 5 and not sources.topic_consistency(question, _gen_texts(candidate)):
+                gen = candidate
             else:
-                raise ValueError("generated steps failed validation: " + "; ".join(problems))
+                # Never ship a mixed-topic turn: refuse cleanly instead.
+                turn = refusal_turn(question)
+                _turn_cache[key] = turn
+                return turn
     turn = layout_turn(question, gen)
     turn["sourceIds"] = [c["id"] for c in chunks]
     _turn_cache[key] = turn

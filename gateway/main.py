@@ -25,6 +25,16 @@ import sources
 
 app = FastAPI(title="medpro-board-gateway")
 
+
+@app.on_event("startup")
+def _warm_refusal_strokes():
+    # Pre-compute refusal-turn strokes so out-of-scope refusals stay
+    # instant even on a cold process.
+    try:
+        board_gen.refusal_turn("اشرح قصور الدرق")
+    except Exception:
+        pass
+
 CHAT_SYSTEM = """أنت مساعد ميد برو الطبي لطلاب الطب. أجب بالعربية الفصحى البسيطة اعتمادًا على نص المصدر المرفق فقط.
 إن لم تجد الجواب في المصدر قل صراحة إن المعلومة غير موجودة في مراجعنا. لا تخترع جرعات أو أرقامًا غير موجودة في المصدر.
 اختصر الجواب ما لم يُطلب التفصيل."""
@@ -99,15 +109,40 @@ def board_turn(body: TurnIn):
         raise HTTPException(502, f"generation failed: {e}")
 
 
+def _refusal_text() -> str:
+    scope = "، ".join(sources.scope_topics())
+    return (f"هذا الموضوع خارج مصادري الحالية، فلن أجيب عنه حتى لا أخلط بين المواضيع. "
+            f"مصادري الحالية تغطي: {scope}. اسألني عن أحد هذه المواضيع، أو انتظر توسعة المصادر.")
+
+
+def _chat_topic_query(messages: list[dict]) -> str:
+    """Topic-bearing query for the gate: last user turn, widened with
+    earlier user turns when it is a short follow-up («وما علاجه؟»)."""
+    users = [m.get("content", "") for m in messages if m.get("role") == "user"]
+    if not users:
+        return ""
+    query = users[-1]
+    if len(sources.topic_terms(query)) < 2 and len(users) > 1:
+        query = " ".join(users[-3:])
+    return query
+
+
 @app.post("/chat")
 def chat(body: ChatIn):
-    last_user = next((m.get("content", "") for m in reversed(body.messages)
-                      if m.get("role") == "user"), "")
-    chunks = sources.retrieve(last_user, k=5)
+    query = _chat_topic_query(body.messages)
+    rel = sources.assess_relevance(query, k=5)
+    if not rel["ok"]:
+        return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
+    chunks = rel["chunks"]
     ctx = sources.context_text(chunks)
     messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\nنص المصدر:\n" + ctx}]
     messages += [m for m in body.messages if m.get("role") in ("user", "assistant")][-8:]
-    reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.3)
+    reply = cf_client.chat_text(messages, strong=False, max_tokens=900, temperature=0.3)
+    if sources.topic_consistency(query, [reply]):
+        reply = cf_client.chat_text(messages, strong=True, max_tokens=900,
+                                    temperature=0.2, cache=False)
+        if sources.topic_consistency(query, [reply]):
+            return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
     return {"reply": reply, "sourceIds": [c["id"] for c in chunks]}
 
 
@@ -140,7 +175,10 @@ def flashcards(body: FlashcardsIn):
 
 @app.post("/plan")
 def plan(body: PlanIn):
-    chunks = sources.retrieve(body.subject, k=5)
+    rel = sources.assess_relevance(body.subject, k=5)
+    if not rel["ok"]:
+        return {"plan": [], "refused": True, "reply": _refusal_text()}
+    chunks = rel["chunks"]
     topics = sorted({c.get("topic", "") for c in chunks if c.get("topic")})
     prompt = f"""ابنِ خطة دراسة {body.days} أيام لمادة «{body.subject}» اعتمادًا على مواضيع مراجعنا: {', '.join(topics) or 'المواضيع الأساسية'}.
 أعد JSON فقط: {{"plan": [{{"day": 1, "title": "...", "tasks": ["...", "..."]}}]}}
@@ -155,7 +193,10 @@ def plan(body: PlanIn):
 
 @app.post("/exam")
 def exam(body: ExamIn):
-    chunks = sources.retrieve(body.subject, k=6)
+    rel = sources.assess_relevance(body.subject, k=6)
+    if not rel["ok"]:
+        return {"questions": [], "sourceIds": [], "refused": True, "reply": _refusal_text()}
+    chunks = rel["chunks"]
     ctx = sources.context_text(chunks)
     prompt = f"""اكتب {body.count} أسئلة اختيار من متعدد بالعربية من نص المصدر فقط، بمستوى امتحان وطني.
 أعد JSON فقط: {{"questions": [{{"stem": "...", "options": ["...", "...", "...", "..."], "correctIndex": 0, "explanation": "..."}}]}}
@@ -166,8 +207,13 @@ def exam(body: ExamIn):
     data = _json_from(raw)
     qs = [q for q in data.get("questions", [])
           if q.get("stem") and len(q.get("options", [])) == 4 and 0 <= q.get("correctIndex", -1) < 4]
+    # Topic consistency: drop any question drifting off the subject.
+    qs = [q for q in qs
+          if not sources.topic_consistency(
+              body.subject,
+              [q.get("stem", ""), q.get("explanation", "")] + list(q.get("options", [])))]
     if not qs:
-        raise HTTPException(422, "no valid questions generated")
+        return {"questions": [], "sourceIds": [], "refused": True, "reply": _refusal_text()}
     return {"questions": qs, "sourceIds": [c["id"] for c in chunks]}
 
 
