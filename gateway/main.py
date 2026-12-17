@@ -37,7 +37,8 @@ def _warm_refusal_strokes():
 
 CHAT_SYSTEM = """أنت مساعد ميد برو الطبي لطلاب الطب. أجب بالعربية الفصحى البسيطة اعتمادًا على نص المصدر المرفق فقط.
 إن لم تجد الجواب في المصدر قل صراحة إن المعلومة غير موجودة في مراجعنا. لا تخترع جرعات أو أرقامًا غير موجودة في المصدر.
-اختصر الجواب ما لم يُطلب التفصيل."""
+التزم بمصطلحات المصدر كما هي حرفيًا: لا تذكر أسماء بديلة أو مرادفات أو مساواة بين مرضين غير موجودة في المصدر، ولا تربط موضوع السؤال بأي موضوع آخر.
+اكتب بالعربية فقط. اختصر الجواب ما لم يُطلب التفصيل."""
 
 
 class TurnIn(BaseModel):
@@ -137,14 +138,19 @@ def chat(body: ChatIn):
     ctx = sources.context_text(chunks)
     messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\nنص المصدر:\n" + ctx}]
     messages += [m for m in body.messages if m.get("role") in ("user", "assistant")][-8:]
-    reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.3)
-    problems = sources.topic_consistency(query, [reply])
-    if sources.support_score(reply, chunks) < 0.3:
-        problems.append("weak source support")
-    if problems:
+    def _reply_problems(text: str) -> list[str]:
+        probs = sources.topic_consistency(query, [text])
+        if sources.support_score(text, chunks) < 0.35:
+            probs.append("weak source support")
+        if re.search(r"[一-鿿぀-ヿ가-힯]", text):
+            probs.append("foreign script in reply")
+        return probs
+
+    reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.2)
+    if _reply_problems(reply):
         reply = cf_client.chat_text(messages, strong=True, max_tokens=900,
-                                    temperature=0.2, cache=False)
-        if sources.topic_consistency(query, [reply]) or sources.support_score(reply, chunks) < 0.3:
+                                    temperature=0.15, cache=False)
+        if _reply_problems(reply):
             return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
     return {"reply": reply, "sourceIds": [c["id"] for c in chunks]}
 
