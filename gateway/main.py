@@ -28,12 +28,18 @@ app = FastAPI(title="medpro-board-gateway")
 
 @app.on_event("startup")
 def _warm_refusal_strokes():
-    # Pre-compute refusal-turn strokes so out-of-scope refusals stay
-    # instant even on a cold process.
-    try:
-        board_gen.refusal_turn("اشرح قصور الدرق")
-    except Exception:
-        pass
+    # Pre-compute refusal + corpus-vocabulary strokes in the background
+    # so refusals stay instant and live layout hits a warm cache.
+    import threading
+
+    def _warm():
+        try:
+            board_gen.refusal_turn("اشرح قصور الدرق")
+            board_gen.warm_stroke_cache()
+        except Exception:
+            pass
+
+    threading.Thread(target=_warm, daemon=True).start()
 
 CHAT_SYSTEM = """أنت مساعد ميد برو الطبي لطلاب الطب. أجب بالعربية الفصحى البسيطة اعتمادًا على نص المصدر المرفق فقط.
 إن لم تجد الجواب في المصدر قل صراحة إن المعلومة غير موجودة في مراجعنا. لا تخترع جرعات أو أرقامًا غير موجودة في المصدر.
@@ -137,11 +143,14 @@ def chat(body: ChatIn):
     ctx = sources.context_text(chunks)
     messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\nنص المصدر:\n" + ctx}]
     messages += [m for m in body.messages if m.get("role") in ("user", "assistant")][-8:]
-    reply = cf_client.chat_text(messages, strong=False, max_tokens=900, temperature=0.3)
-    if sources.topic_consistency(query, [reply]):
+    reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.3)
+    problems = sources.topic_consistency(query, [reply])
+    if sources.support_score(reply, chunks) < 0.3:
+        problems.append("weak source support")
+    if problems:
         reply = cf_client.chat_text(messages, strong=True, max_tokens=900,
                                     temperature=0.2, cache=False)
-        if sources.topic_consistency(query, [reply]):
+        if sources.topic_consistency(query, [reply]) or sources.support_score(reply, chunks) < 0.3:
             return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
     return {"reply": reply, "sourceIds": [c["id"] for c in chunks]}
 
@@ -164,7 +173,7 @@ def flashcards(body: FlashcardsIn):
 أعد JSON فقط: {{"cards": [{{"front": "...", "back": "..."}}]}} بعدد {body.count} بطاقة كحد أقصى.
 النص:
 {body.text[:6000]}"""
-    raw = cf_client.chat_text([{"role": "user", "content": prompt}], strong=False,
+    raw = cf_client.chat_text([{"role": "user", "content": prompt}], strong=True,
                               max_tokens=1600, temperature=0.3)
     data = _json_from(raw)
     cards = [c for c in data.get("cards", []) if c.get("front") and c.get("back")]
@@ -183,7 +192,7 @@ def plan(body: PlanIn):
     prompt = f"""ابنِ خطة دراسة {body.days} أيام لمادة «{body.subject}» اعتمادًا على مواضيع مراجعنا: {', '.join(topics) or 'المواضيع الأساسية'}.
 أعد JSON فقط: {{"plan": [{{"day": 1, "title": "...", "tasks": ["...", "..."]}}]}}
 كل يوم: عنوان و2-4 مهام قصيرة (قراءة، بطاقات، أسئلة، مراجعة)."""
-    raw = cf_client.chat_text([{"role": "user", "content": prompt}], strong=False,
+    raw = cf_client.chat_text([{"role": "user", "content": prompt}], strong=True,
                               max_tokens=1400, temperature=0.3)
     data = _json_from(raw)
     if not data.get("plan"):

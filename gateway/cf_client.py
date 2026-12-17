@@ -21,11 +21,11 @@ _cache: dict[str, dict] = {}
 _usage = {"neurons": 0.0, "calls": 0, "by_model": {}}
 
 
-def _post(body: dict, timeout: int = 120) -> dict:
+def _post(body: dict, timeout: int = 120, attempts: int = 5) -> dict:
     import http.client
     data = json.dumps(body).encode()
     last_err = None
-    for attempt in range(5):
+    for attempt in range(attempts):
         req = urllib.request.Request(
             CF_URL, data=data,
             headers={"Content-Type": "application/json",
@@ -70,7 +70,7 @@ def chat_text(messages: list[dict], strong: bool = False, max_tokens: int = 1200
             "temperature": temperature}
 
     def run():
-        result = _post(body)
+        result = _post(body, timeout=75, attempts=3)
         return result["choices"][0]["message"]["content"]
 
     if cache:

@@ -97,7 +97,7 @@ GEN_PROMPT = """أنت معلّم طب يشرح على لوح. اكتب خطوا
 قواعد صارمة:
 - لا معلومة من خارج نص المصدر. كل خطوة يجب أن تستند إلى جمل موجودة في المصدر.
 - اللغة العربية الفصحى البسيطة. المصطلحات الطبية دقيقة كما في المصدر.
-- 7 إلى 9 خطوات بترتيب تعليمي: عنوان، تعريف وآلية، أسباب إن وجدت بالمصدر، نتائج وأعراض، علامات وفحص، خلاصة أو علاج إن وجد بالمصدر.
+- 6 إلى 8 خطوات بترتيب تعليمي: عنوان، تعريف وآلية، أسباب إن وجدت بالمصدر، نتائج وأعراض، علامات وفحص، خلاصة أو علاج إن وجد بالمصدر.
 - كل خطوة: كلام منطوق (جملة أو جملتان غنيتان) + نص قصير يُكتب على اللوح (سطر إلى 3 أسطر).
 - الخطوة الأولى: speechText يقدّم الدرس، وboardText فارغ أو سطر واحد.
 - إن كان الدرس عن الصمام التاجي: الخطوة الثانية حتمًا تحمل "diagram": "mitral_valve"، وخطوة الآلية تحمل "diagramState": "stenotic"، وخطوة النتائج تحمل "diagramState": "pressure" ثم "lungs" عند ذكر الرئتين.
@@ -280,9 +280,13 @@ def build_turn(question: str) -> dict:
         _turn_cache[key] = turn
         return turn
     chunks = rel["chunks"]
-    # Fast model first; the validator (structure + support + topic
-    # consistency) decides, and the strong model is the fallback.
-    gen = generate_steps(question, chunks, strong=False)
+    # Strong model directly: the fast model proved too weak for Arabic
+    # medical steps (failed validation, doubled latency). Speed comes
+    # from the relevance-filtered context and pre-warmed stroke cache.
+    import time as _time
+    t0 = _time.time()
+    gen = generate_steps(question, chunks, strong=True)
+    gen_ms = int((_time.time() - t0) * 1000)
     problems = validate_steps(gen, chunks, question)
     if problems:
         ctx = sources.context_text(chunks)
@@ -310,7 +314,25 @@ def build_turn(question: str) -> dict:
                 turn = refusal_turn(question)
                 _turn_cache[key] = turn
                 return turn
+    t1 = _time.time()
     turn = layout_turn(question, gen)
+    turn["timingMs"] = {"generate": gen_ms, "layout": int((_time.time() - t1) * 1000)}
     turn["sourceIds"] = [c["id"] for c in chunks]
     _turn_cache[key] = turn
     return turn
+
+
+def warm_stroke_cache() -> int:
+    """Pre-compute strokes for corpus vocabulary so live layout is fast."""
+    words: set[str] = set()
+    for c in sources.load_corpus():
+        words.update(re.findall(r"[؀-ۿ]{2,}", c["text"] + " " + c.get("topic", "")))
+    words.update("خارج مصادري الحالية القلب والصمامات فقط تضيق الصمام التاجي الأذين الأيسر البطين وريقتان فوهة ضيقة ارتفاع الضغط إلى الرئتين".split())
+    n = 0
+    for w in words:
+        try:
+            _word(w)
+            n += 1
+        except Exception:
+            pass
+    return n
