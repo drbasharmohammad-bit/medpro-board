@@ -27,6 +27,8 @@ import math
 import os
 import re
 from array import array
+import gc
+import zlib
 from collections import Counter, defaultdict
 
 _DIR = os.path.dirname(__file__)
@@ -119,6 +121,7 @@ def _chunk_hook(d: dict):
         d["s"] = array("i", d["s"])
         d["qs"] = array("i", d.get("qs") or [])
         d["ts"] = tuple(d.get("ts") or [])
+        d["tz"] = zlib.compress(d.pop("text").encode("utf-8"), 6)
     return d
 
 
@@ -140,6 +143,9 @@ def load_corpus() -> list[dict]:
                 c["s"] = array("i", c["s"])
                 c["qs"] = array("i", c.get("qs") or [])
                 c["ts"] = tuple(c.get("ts") or [])
+                # Text kept zlib-compressed: only the <=8 chunks a turn
+                # uses are decompressed (512MB free instance budget).
+                c["tz"] = zlib.compress(c.pop("text").encode("utf-8"), 6)
                 c["subject"] = _sys.intern(c.get("subject") or "")
                 c["topic"] = _sys.intern(c.get("topic") or "")
                 c["source"] = _sys.intern(c.get("source") or "")
@@ -364,7 +370,7 @@ def context_text(chunks: list[dict], max_chars: int = 7000) -> str:
         key = (c.get("subject"), c.get("topic"))
         if per_topic[key] >= 2:
             continue
-        t = f"[{c['id']}]\n{c['text']}"
+        t = f"[{c['id']}]\n{zlib.decompress(c['tz']).decode('utf-8')}"
         if total + len(t) > max_chars:
             continue
         per_topic[key] += 1

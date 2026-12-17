@@ -13,106 +13,60 @@ import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "handwriting"))
-from strokes_v2 import load_font, word_strokes_v2  # noqa: E402
+import strokes_server  # noqa: E402
 from ink_timing import align_step, dynamics_for_path  # noqa: E402
 from diagram import diagram, line, arrow  # noqa: E402
 
 import cf_client
 import sources
 
-FONT_PATH = os.path.join(os.path.dirname(__file__), "handwriting", "Marhey-Medium.ttf")
-FONT = load_font(FONT_PATH)
 BOARD_W, BOARD_H = 1600, 2400
 COLORS = {"ink": "#1A237E", "red": "#C62828", "green": "#2E7D32", "amber": "#B8860B"}
 
-_word_cache: dict[str, tuple] = {}
 _turn_cache: dict[str, dict] = {}
 
 
-def _flat(strokes) -> list:
-    """Strokes as flat float arrays [x,y,w,t, x,y,w,t, ...] (low memory)."""
-    from array import array
-
-    out = []
-    for s in strokes:
-        flat = array("f")
-        for p in s:
-            flat.extend((float(p[0]), float(p[1]), float(p[2]), float(p[3])))
-        out.append(flat)
-    return out
-
-
-def _load_stroke_cache() -> None:
-    """Precomputed strokes shipped as an asset: layout on the small
-    gateway instance must not skeletonize words at request time."""
-    path = os.path.join(os.path.dirname(__file__), "handwriting", "stroke_cache.json.gz")
-    try:
-        import gzip
-
-        with gzip.open(path, "rt", encoding="utf-8") as f:
-            data = json.load(f)
-        for w, v in data.items():
-            _word_cache[w] = (_flat(v["s"]), v["b"], v["p"], v["a"], v["h"])
-    except Exception:
-        pass
-
-
-_load_stroke_cache()
-
-
-def _word(w: str):
-    # Diacritic-insensitive: board words rarely need vocalization marks,
-    # and this keeps cache hit-rate high for model-generated variants.
-    w = re.sub(r"[ً-ٰٟ]", "", w)
-    if w not in _word_cache:
-        # Uncached words are computed at reduced bitmap resolution: the
-        # full-resolution skeletonize spikes memory past the small
-        # instance limit. Cached words keep full quality.
-        strokes, baseline, pad, adv, h = word_strokes_v2(FONT, FONT_PATH, w, px_per_em=400)
-        _word_cache[w] = (_flat(strokes), baseline, pad, adv, h)
-    return _word_cache[w]
+def _clean_word(w: str) -> str:
+    # Keep shadda (it is written); drop other vocalization marks.
+    return re.sub(r"[ً-ٰٓ]", "", w)
 
 
 def text_mark(text: str, right_x: float, baseline_y: float, em: float,
               color: str = "ink", align: str = "right") -> dict:
-    words = text.split()
+    """Server-side stroke generation (their mechanism): the gateway composes
+    human pen paths per word and streams points; the client only animates.
+    em = x-height in board px. One baseline per line (no per-word jitter)."""
+    xh = em
+    thick = round(xh * 0.055, 2)
+    gap = xh * 0.55
     data = []
     total = 0.0
-    gap = em * 0.30
-    for w in words:
-        strokes, baseline, pad, adv_px, _h = _word(w)
-        scale = em / 1200.0
-        ww = adv_px * scale
-        data.append((w, strokes, baseline, pad, scale, ww))
+    for w in text.split():
+        cw = _clean_word(w)
+        paths_w, ww, _dur = strokes_server.word_paths(cw, xh, thick)
+        data.append((cw, paths_w, ww))
         total += ww + gap
     total -= gap
     x_cursor = (BOARD_W + total) / 2 if align == "center" else right_x
     paths = []
     word_spans = []
-    for w, strokes, baseline, pad, scale, ww in data:
-        x0 = x_cursor - ww
-        # subtle human baseline jitter, deterministic per word
-        jitter = ((hash(w) % 13) - 6) / 6.0 * em * 0.012
-        y0 = baseline_y + jitter - baseline * scale
+    for cw, paths_w, ww in data:
         start_idx = len(paths)
-        for s in strokes:
-            paths.append([[round(x0 + (s[i] - pad) * scale, 1),
-                           round(y0 + s[i + 1] * scale, 1),
-                           round(max(1.2, s[i + 2] * scale), 1),
-                           int(s[i + 3])] for i in range(0, len(s), 4)])
-        word_spans.append({"word": w, "pathStart": start_idx, "pathEnd": len(paths)})
+        for s in paths_w:
+            paths.append([[round(x_cursor + p[0], 1), round(baseline_y + p[1], 1),
+                           p[2], p[3]] for p in s])
+        word_spans.append({"word": cw, "pathStart": start_idx, "pathEnd": len(paths)})
         x_cursor -= ww + gap
     return {"kind": "text", "text": text, "color": COLORS[color],
-            "thickness": round(em * 0.055, 1), "paths": paths,
+            "thickness": thick, "paths": paths,
             "wordSpans": word_spans}
 
 
 def text_width(text: str, em: float) -> float:
     total = 0.0
-    gap = em * 0.30
+    gap = em * 0.55
     for w in text.split():
-        _, _, _, adv_px, _h = _word(w)
-        total += adv_px * (em / 1200.0) + gap
+        total += strokes_server.word_width(_clean_word(w), em) + gap
     return total - gap
 
 
@@ -286,11 +240,16 @@ def layout_turn(question: str, gen: dict) -> dict:
                     em = max(72, em * 1380 / w)
                 color = "red" if (highlight and highlight in ln) else "ink"
                 marks.append(text_mark(ln, 1520, y, em, color))
-                y += em * 1.5
+                y += em * 1.9
             focus = {"cx": 800, "cy": max(y - 300, 300), "zoom": 1.0} if not diagram_drawn or state else focus
 
         duration_ms = int(len(speech) / 13.5 * 1000)
         align_step(marks, [], duration_ms)
+        # Ink keeps its natural teaching pace: the step lasts until the
+        # pen finishes, even if the voice ends a beat earlier.
+        ink_end = max((pt[3] for m in marks for path in m.get("paths", [])
+                       for pt in path), default=0)
+        duration_ms = max(duration_ms, int(ink_end) + 250)
         steps_out.append({
             "index": i,
             "marks": marks,
@@ -378,5 +337,7 @@ def build_turn(question: str) -> dict:
                      "cached": False}
     turn["sourceIds"] = [c["id"] for c in chunks]
     _turn_cache[key] = turn
+    while len(_turn_cache) > 60:
+        _turn_cache.pop(next(iter(_turn_cache)))
     return turn
 
