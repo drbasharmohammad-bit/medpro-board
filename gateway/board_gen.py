@@ -135,7 +135,7 @@ GEN_PROMPT = """أنت معلّم طب يشرح على لوح. اكتب خطوا
 قواعد صارمة:
 - لا معلومة من خارج نص المصدر. كل خطوة يجب أن تستند إلى جمل موجودة في المصدر.
 - اللغة العربية الفصحى البسيطة. المصطلحات الطبية دقيقة كما في المصدر.
-- 6 إلى 8 خطوات بترتيب تعليمي: عنوان، تعريف وآلية، أسباب إن وجدت بالمصدر، نتائج وأعراض، علامات وفحص، خلاصة أو علاج إن وجد بالمصدر.
+- 6 إلى 8 خطوات بترتيب قالب المرض: عنوان، تعريف، آلية، أسباب، أعراض ونتائج، علامات وفحص، علاج، نقاط امتحانية. استخدم حقول المصدر المهيكلة كما هي (التعليل والآلية للآلية، والزبدة للنقاط الامتحانية) واذكر معرّف المصدر بين قوسين عند الاستناد إليه.
 - كل خطوة: كلام منطوق (جملة أو جملتان غنيتان) + نص قصير يُكتب على اللوح (سطر إلى 3 أسطر).
 - الخطوة الأولى: speechText يقدّم الدرس، وboardText فارغ أو سطر واحد.
 - إن كان الدرس عن الصمام التاجي: الخطوة الثانية حتمًا تحمل "diagram": "mitral_valve"، وخطوة الآلية تحمل "diagramState": "stenotic"، وخطوة النتائج تحمل "diagramState": "pressure" ثم "lungs" عند ذكر الرئتين.
@@ -197,13 +197,13 @@ def validate_steps(gen: dict, chunks: list[dict], question: str = "") -> list[st
             if score < 0.38:
                 problems.append(f"step {i}: weak source support {score:.2f}")
     if question:
-        problems.extend(sources.topic_consistency(question, _gen_texts(gen)))
+        problems.extend(sources.topic_consistency(question, _gen_texts(gen), chunks))
     return problems
 
 
 def refusal_turn(question: str) -> dict:
     """Clean, instant refusal in the exact turn shape the app parses."""
-    scope = "، ".join(sources.scope_topics())
+    scope = sources.scope_summary()
     gen = {
         "title": "خارج مصادري الحالية",
         "steps": [
@@ -213,7 +213,7 @@ def refusal_turn(question: str) -> dict:
             },
             {
                 "speechText": f"مصادري الحالية تغطي: {scope}. اسألني عن أحد هذه المواضيع، أو انتظر توسعة المصادر.",
-                "boardText": ["مصادري الحالية", "القلب والصمامات فقط"],
+                "boardText": ["مصادري الحالية", f"{len(sources.scope_subjects())} مادة ومصدرًا"],
             },
         ],
     }
@@ -309,13 +309,28 @@ def layout_turn(question: str, gen: dict) -> dict:
     }
 
 
+DAILY_NEURON_BUDGET = 9500.0  # Workers AI free tier: 10,000 neurons/day
+
+
+def _quota_exhausted() -> bool:
+    return cf_client.usage_report().get("neurons", 0.0) >= DAILY_NEURON_BUDGET
+
+
 def build_turn(question: str) -> dict:
     key = hashlib.sha256(("turn:" + question.strip()).encode()).hexdigest()
     if key in _turn_cache:
-        return _turn_cache[key]
+        hit = dict(_turn_cache[key])
+        hit["usage"] = {"neurons": 0.0, "cached": True}
+        return hit
+    if _quota_exhausted():
+        turn = refusal_turn(question)
+        turn["refusalReason"] = "daily_quota"
+        turn["steps"][0]["speechText"] = "حصة الذكاء المجانية لليوم انتهت، فأوقف الشرح حتى لا أجيب بلا مصدر. عود غدًا أو اسأل عن درس محفوظ."
+        turn["steps"][0]["boardText"] = ["انتهت حصة اليوم"]
+        return turn
     # Relevance gate: no genuine topic coverage -> instant clean refusal,
     # never generation from nearest-but-foreign chunks.
-    rel = sources.assess_relevance(question, k=6)
+    rel = sources.assess_relevance(question, k=8)
     if not rel["ok"]:
         turn = refusal_turn(question)
         _turn_cache[key] = turn
@@ -326,6 +341,7 @@ def build_turn(question: str) -> dict:
     # from the relevance-filtered context and pre-warmed stroke cache.
     import time as _time
     t0 = _time.time()
+    neurons0 = cf_client.usage_report().get("neurons", 0.0)
     gen = generate_steps(question, chunks, strong=True)
     gen_ms = int((_time.time() - t0) * 1000)
     problems = validate_steps(gen, chunks, question)
@@ -348,7 +364,7 @@ def build_turn(question: str) -> dict:
                 if score >= 0.34:
                     kept.append(s)
             candidate = dict(gen, steps=kept)
-            if len(kept) >= 5 and not sources.topic_consistency(question, _gen_texts(candidate)):
+            if len(kept) >= 5 and not sources.topic_consistency(question, _gen_texts(candidate), chunks):
                 gen = candidate
             else:
                 # Never ship a mixed-topic turn: refuse cleanly instead.
@@ -358,6 +374,8 @@ def build_turn(question: str) -> dict:
     t1 = _time.time()
     turn = layout_turn(question, gen)
     turn["timingMs"] = {"generate": gen_ms, "layout": int((_time.time() - t1) * 1000)}
+    turn["usage"] = {"neurons": round(cf_client.usage_report().get("neurons", 0.0) - neurons0, 1),
+                     "cached": False}
     turn["sourceIds"] = [c["id"] for c in chunks]
     _turn_cache[key] = turn
     return turn

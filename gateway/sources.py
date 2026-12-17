@@ -1,33 +1,49 @@
 """Source retrieval + topic-relevance gate — our references only.
 
-Retrieval is Arabic-aware (light stemming + IDF-weighted overlap) over the
-bundled corpus. Two guards keep the assistant from ever mixing topics:
+Corpus: structured chunks built by build_corpus.py from our references
+(explained banks, Davidson, First Aid, library books). Each chunk carries
+subject, topic and disease-template fields rendered as labeled text, so
+retrieval hands the model ready-to-answer material.
 
+Retrieval is Arabic-aware (light stemming + IDF-weighted overlap) over
+inverted indexes of precomputed stem ids — fast and light enough for the
+small gateway instance at ~50k chunks.
+
+Two guards keep the assistant from ever mixing topics:
 1. Relevance gate (pre-generation): a question may only be answered when
-   its *topic terms* are genuinely covered by the corpus — weighted by
-   term rarity, anchored to a real corpus topic. A shared generic word
-   (e.g. «قصور») is not enough: «قصور الدرق» must not retrieve cardiac
-   chunks just because «قصور» appears in them.
+   its topic terms are covered by the *subject-bearing* text of corpus
+   chunks (topic + question/heading stems), anchored to a real topic.
+   Incidental co-occurrence of words in a long text is not coverage:
+   «نظرية النسبية» must not pass because «نسبة» and «النظر» happen to
+   appear in obstetrics prose.
 2. Topic consistency (post-generation): generated speech/board text must
-   stay on the question's topic. A sentence that ties a foreign question
-   term to a corpus topic (e.g. «قصور الدرق … يؤثر على الصمام التاجي»)
-   is rejected, as is text where foreign topic terms dominate and the
-   question's own terms are absent.
+   stay on the question's topic and within the retrieved subjects. A
+   sentence tying the question's topic to another subject's topic stems
+   (e.g. «قصور الدرق … يؤثر على الصمام التاجي») is rejected.
 """
+import gzip
 import json
 import math
 import os
 import re
-from collections import Counter
+from array import array
+from collections import Counter, defaultdict
 
-_CORPUS_PATH = os.path.join(os.path.dirname(__file__), "corpus.json")
+_DIR = os.path.dirname(__file__)
+_CORPUS_GZ = os.path.join(_DIR, "corpus.json.gz")
+_CORPUS_JSON = os.path.join(_DIR, "corpus.json")
+
 _corpus: list[dict] = []
-_df: Counter = Counter()
-_idf: dict[str, float] = {}
+_vocab: list[str] = []
+_vid: dict[str, int] = {}
+_postings: dict[int, array] = {}
+_gate_postings: dict[int, array] = {}
+_idf: dict[int, float] = {}
+_subject_topics: dict[str, set[int]] = {}
+_subjects: list[str] = []
 
 _STOP = set("في من إلى على أن إن ما لا لم لن هو هي كان كانت يكون تكون هذا هذه ذلك التي الذي مع عن عند بعد قبل بين غير كل أي كما أيضا قد لقد ثم أو أم بل لكن حتى إذا لو".split())
 
-# Instruction / aspect words: they frame a question but are not its topic.
 _GENERIC = set(
     "اشرح شرح اذكر عرف تعريف لخص ملخص ماذا كيف لماذا معلومات حول علاج اسباب سبب "
     "اعراض عرض علامات تشخيص مضاعفات اليه دور وظيفه اهم فرق مقارنه حاله مرض "
@@ -37,17 +53,17 @@ _GENERIC = set(
 )
 
 _SUFFIXES = ("يات", "ات", "ون", "ين", "ان", "ها", "هم", "هن", "نا", "كم", "كن", "يه", "ه", "ي", "ك")
+_VALVES = ("تاج", "ابهر", "اورط", "شرف")
 
 
 def _norm(text: str) -> str:
-    text = re.sub(r"[ً-ٰٟ]", "", text)  # strip diacritics
+    text = re.sub(r"[ً-ٰٟ]", "", text)
     text = text.replace("إ", "ا").replace("أ", "ا").replace("آ", "ا")
     text = text.replace("ة", "ه").replace("ى", "ي").replace("ؤ", "و").replace("ئ", "ي")
     return text
 
 
 def _stem(tok: str) -> str:
-    """Light Arabic stem: strip definite article + common suffixes."""
     t = tok
     if t[:3] in ("وال", "بال", "كال", "فال") and len(t) > 5:
         t = t[3:]
@@ -80,122 +96,214 @@ def _stem_list(text: str) -> list[str]:
 _GENERIC_STEMS = {_stem(t) for t in _GENERIC}
 
 
+def _sid(stem: str) -> int:
+    return _vid.get(stem, -1)
+
+
+def _df_of(sid: int) -> int:
+    p = _postings.get(sid)
+    return len(p) if p is not None else 0
+
+
+def _idf_of(sid: int) -> float:
+    if sid in _idf:
+        return _idf[sid]
+    return math.log(len(_corpus) + 1) + 1.0
+
+
+def _chunk_hook(d: dict):
+    # Runs per JSON object during parse: slim chunk dicts immediately so
+    # peak memory stays low (fields duplicate the structured text).
+    if "s" in d and "text" in d:
+        d.pop("fields", None)
+        d["s"] = array("i", d["s"])
+        d["qs"] = array("i", d.get("qs") or [])
+        d["ts"] = tuple(d.get("ts") or [])
+    return d
+
+
 def load_corpus() -> list[dict]:
-    global _corpus, _df, _idf
-    if not _corpus:
-        with open(_CORPUS_PATH, encoding="utf-8") as f:
+    global _corpus, _vocab, _vid, _postings, _gate_postings, _idf, _subject_topics, _subjects
+    if _corpus:
+        return _corpus
+    jsonl = os.path.join(_DIR, "corpus.jsonl.gz")
+    if os.path.exists(jsonl):
+        # Streamed line-by-line: parse peak stays near one chunk.
+        import sys as _sys
+        with gzip.open(jsonl, "rt", encoding="utf-8") as f:
+            _vocab = json.loads(f.readline())["vocab"]
+            for line in f:
+                if not line.strip():
+                    continue
+                c = json.loads(line)
+                c.pop("fields", None)
+                c["s"] = array("i", c["s"])
+                c["qs"] = array("i", c.get("qs") or [])
+                c["ts"] = tuple(c.get("ts") or [])
+                c["subject"] = _sys.intern(c.get("subject") or "")
+                c["topic"] = _sys.intern(c.get("topic") or "")
+                c["source"] = _sys.intern(c.get("source") or "")
+                _corpus.append(c)
+    elif os.path.exists(_CORPUS_GZ):
+        with gzip.open(_CORPUS_GZ, "rt", encoding="utf-8") as f:
+            data = json.load(f, object_hook=_chunk_hook)
+        _vocab = data["vocab"]
+        _corpus = data["chunks"]
+        del data
+    else:
+        with open(_CORPUS_JSON, encoding="utf-8") as f:
             _corpus = json.load(f)
+        _vocab = []
+        vmap: dict[str, int] = {}
+
+        def ids(text):
+            out = []
+            for s in _stems(text):
+                if s not in vmap:
+                    vmap[s] = len(_vocab)
+                    _vocab.append(s)
+                out.append(vmap[s])
+            return array("i", sorted(out))
+
         for c in _corpus:
-            c["_tokens"] = _tokens(c["text"] + " " + c.get("topic", ""))
-            c["_stems"] = _stems(c["text"] + " " + c.get("topic", ""))
-            c["_topic_stems"] = _stems(c.get("topic", ""))
-        _df = Counter()
-        for c in _corpus:
-            for s in c["_stems"]:
-                _df[s] += 1
-        n = len(_corpus)
-        _idf = {s: math.log((n + 1) / (d + 1)) + 1.0 for s, d in _df.items()}
+            c["s"] = ids(c["text"] + " " + c.get("topic", ""))
+            c["qs"] = ids(c.get("topic", ""))
+            c["ts"] = tuple(ids(c.get("topic", "")))
+            c["vc"] = [0, 0, 0, 0]
+    _vid = {s: i for i, s in enumerate(_vocab)}
+    postings: dict[int, array] = {}
+    gate_postings: dict[int, array] = {}
+    subj_topics: dict[str, set[int]] = defaultdict(set)
+    subjects: list[str] = []
+    for i, c in enumerate(_corpus):
+        for sid in c["s"]:
+            p = postings.get(sid)
+            if p is None:
+                p = postings[sid] = array("i")
+            p.append(i)
+        for sid in c["qs"]:
+            p = gate_postings.get(sid)
+            if p is None:
+                p = gate_postings[sid] = array("i")
+            p.append(i)
+        subj = c.get("subject") or ""
+        if subj and subj not in subjects:
+            subjects.append(subj)
+        subj_topics[subj].update(c["ts"])
+    _postings = postings
+    _gate_postings = gate_postings
+    _subject_topics = dict(subj_topics)
+    _subjects = subjects
+    n = len(_corpus)
+    _idf = {sid: math.log((n + 1) / (len(p) + 1)) + 1.0 for sid, p in _postings.items()}
+    # Topic-subject spread per stem: distinctive topic stems are those
+    # naming few subjects and not corpus-ubiquitous.
+    global _topic_spread
+    _topic_spread = {}
+    for tids in _subject_topics.values():
+        for t in tids:
+            _topic_spread[t] = _topic_spread.get(t, 0) + 1
     return _corpus
 
 
-def _idf_of(stem: str) -> float:
-    load_corpus()
-    if stem in _idf:
-        return _idf[stem]
-    return math.log(len(_corpus) + 1) + 1.0  # unseen term: maximally distinctive
+_topic_spread: dict[int, int] = {}
+
+
+def _distinctive(sid: int) -> bool:
+    return _topic_spread.get(sid, 99) <= 6 and _df_of(sid) <= 4000
 
 
 def topic_terms(query: str) -> set[str]:
-    """The question's subject terms (stems), instruction/aspect words removed."""
     load_corpus()
     out: set[str] = set()
     for s in _stems(query):
-        # Attached conjunction/preposition (وقصور، باختصار): canonicalize
-        # only when the stripped form is a known corpus/generic stem, so
-        # real و-initial words (وريقة، وذمة) are never mangled.
         if len(s) >= 5 and s[0] in "وفبل":
             cand = s[1:]
-            if cand in _GENERIC_STEMS or _df.get(cand, 0) > 0:
+            if cand in _GENERIC_STEMS or _df_of(_sid(cand)) > 0:
                 s = cand
         if s not in _GENERIC_STEMS:
             out.add(s)
     return out
 
 
-def _chunk_coverage(terms: set[str], chunk: dict) -> float:
-    total = sum(_idf_of(t) for t in terms)
-    if total <= 0:
-        return 0.0
-    got = sum(_idf_of(t) for t in terms if t in chunk["_stems"])
-    return got / total
-
-
-def assess_relevance(query: str, k: int = 5) -> dict:
-    """Decide whether the corpus genuinely covers the question's topic.
-
-    Returns ok=True only when the question's topic terms are covered
-    (IDF-weighted) and anchored to a real corpus topic. Otherwise the
-    caller must refuse cleanly instead of generating.
-    """
+def assess_relevance(query: str, k: int = 6) -> dict:
+    """Decide whether the corpus genuinely covers the question's topic."""
     corpus = load_corpus()
     terms = topic_terms(query)
     result = {
-        "ok": False,
-        "terms": sorted(terms),
-        "matched": [],
-        "foreign": sorted(terms),
-        "coverage": 0.0,
-        "best_coverage": 0.0,
-        "anchor": False,
-        "chunks": [],
-        "scope": scope_topics(),
+        "ok": False, "terms": sorted(terms), "matched": [], "foreign": sorted(terms),
+        "coverage": 0.0, "best_coverage": 0.0, "gate_coverage": 0.0, "anchor": False,
+        "chunks": [], "scope": scope_subjects(),
     }
     if not terms:
         return result
-    matched = {t for t in terms if _df.get(t, 0) > 0}
-    foreign = terms - matched
-    total_w = sum(_idf_of(t) for t in terms)
-    coverage = sum(_idf_of(t) for t in matched) / total_w if total_w else 0.0
-    def _score(c: dict) -> float:
-        s = _chunk_coverage(terms, c) + 0.15 * len(terms & c["_topic_stems"])
-        # A chunk dominated by a different valve than the question's is
-        # a confusion risk (aortic text for a mitral question): demote it.
-        valve_stems = {"تاج", "ابهر", "اورط", "شرف"}
-        q_valves = terms & valve_stems
-        if q_valves:
-            counts = Counter(_stem_list(c["text"]))
-            foreign_n = sum(counts.get(v, 0) for v in valve_stems - q_valves)
-            own_n = sum(counts.get(v, 0) for v in q_valves)
-            if foreign_n > own_n:
-                s -= 0.25
+    term_ids = {_sid(t) for t in terms}
+    matched_ids = {t for t in term_ids if t >= 0 and _df_of(t) > 0}
+    total_w = sum(_idf_of(t) for t in term_ids)
+    coverage = sum(_idf_of(t) for t in matched_ids) / total_w if total_w else 0.0
+    result.update({
+        "matched": sorted(_vocab[t] for t in matched_ids),
+        "foreign": sorted(terms - {_vocab[t] for t in matched_ids}),
+        "coverage": round(coverage, 3),
+    })
+    if not matched_ids or coverage < 0.6:
+        return result
+
+    # Weighted coverage accumulation over inverted indexes.
+    full_acc: dict[int, float] = defaultdict(float)
+    gate_acc: dict[int, float] = defaultdict(float)
+    for t in matched_ids:
+        w = _idf_of(t)
+        for i in _postings[t]:
+            full_acc[i] += w
+        gp = _gate_postings.get(t)
+        if gp is not None:
+            for i in gp:
+                gate_acc[i] += w
+    if not gate_acc:
+        return result
+    gate_best = max(gate_acc.values()) / total_w
+    best_cov = max(full_acc.values()) / total_w
+    result.update({"best_coverage": round(best_cov, 3), "gate_coverage": round(gate_best, 3)})
+
+    def _score(i: int) -> float:
+        c = corpus[i]
+        s = full_acc[i] / total_w + 0.15 * len(term_ids & set(c["ts"]))
+        if c.get("source") == "topic-digest":
+            s += 0.05
         return s
 
-    scored = sorted(corpus, key=lambda c: -_score(c))
-    best_cov = _chunk_coverage(terms, scored[0]) if scored else 0.0
-    # Anchor: a chunk whose declared topic matches the question and which
-    # itself covers the question well, or any chunk covering it almost
-    # fully (covers English questions matching Davidson text directly).
+    ranked = sorted(full_acc, key=lambda i: -_score(i))
+    # Valve demotion on the head of the ranking only (precomputed counts).
+    valve_pos = {v: n for n, v in enumerate(_VALVES)}
+    q_valves = {valve_pos[v] for v in _VALVES if _sid(v) in term_ids}
+    if q_valves:
+        head = ranked[:60]
+
+        def _adj(i: int) -> float:
+            vc = corpus[i].get("vc") or [0, 0, 0, 0]
+            foreign_n = sum(vc[p] for p in range(4) if p not in q_valves)
+            own_n = sum(vc[p] for p in q_valves)
+            return _score(i) - (0.25 if foreign_n > own_n else 0.0)
+
+        ranked = sorted(head, key=lambda i: -_adj(i)) + ranked[60:]
+
     anchor = any(
-        (terms & c["_topic_stems"]) and _chunk_coverage(terms, c) >= 0.5
-        for c in corpus
-    ) or best_cov >= 0.8
-    result.update({
-        "matched": sorted(matched),
-        "foreign": sorted(foreign),
-        "coverage": round(coverage, 3),
-        "best_coverage": round(best_cov, 3),
-        "anchor": anchor,
-    })
-    if coverage >= 0.6 and best_cov >= 0.5 and anchor:
+        (term_ids & set(corpus[i]["ts"])) and gate_acc.get(i, 0.0) / total_w >= 0.6
+        for i in ranked[:200]
+    )
+    result["anchor"] = anchor
+    if gate_best >= 0.6 and anchor:
         chunks = []
-        davidson_count = 0
-        for c in scored:
-            if _chunk_coverage(terms, c) < 0.34:
+        per_topic: Counter = Counter()
+        for i in ranked:
+            if full_acc[i] / total_w < 0.34:
                 continue
-            if c["id"].startswith("davidson:"):
-                if davidson_count >= 3:
-                    continue
-                davidson_count += 1
+            c = corpus[i]
+            key = (c.get("subject"), c.get("topic"))
+            if per_topic[key] >= 3:
+                continue
+            per_topic[key] += 1
             chunks.append(c)
             if len(chunks) >= k:
                 break
@@ -205,102 +313,124 @@ def assess_relevance(query: str, k: int = 5) -> dict:
     return result
 
 
+def scope_subjects() -> list[str]:
+    load_corpus()
+    return list(_subjects)
+
+
+def scope_summary() -> str:
+    subs = scope_subjects()
+    core = [s for s in subs if not s.startswith(("دافيدسون", "First Aid"))]
+    head = "، ".join(core[:6])
+    rest = len(subs) - 6
+    return f"{head}، و{rest} مادة ومصدرًا آخر" if rest > 0 else head
+
+
 def scope_topics() -> list[str]:
-    corpus = load_corpus()
-    seen: list[str] = []
-    for c in corpus:
-        t = (c.get("topic") or "").strip()
-        if t and t not in seen:
-            seen.append(t)
-    return seen
+    return scope_subjects()
 
 
-def retrieve(query: str, k: int = 5) -> list[dict]:
-    """Relevant chunks only; empty when the topic is outside the corpus."""
+def retrieve(query: str, k: int = 6) -> list[dict]:
     return assess_relevance(query, k=k)["chunks"]
 
 
-def context_text(chunks: list[dict], max_chars: int = 4500) -> str:
-    # Arabic source chunks first: the model grounds Arabic answers in
-    # Arabic text far more reliably than in English course text.
-    ordered = sorted(chunks, key=lambda c: 1 if c["id"].startswith("davidson:") else 0)
+_SOURCE_ORDER = {"damascus-explained": 0, "watani-national": 1, "topic-digest": 2,
+                 "davidson-ar": 3, "firstaid": 4, "book": 5}
+
+
+def context_text(chunks: list[dict], max_chars: int = 7000) -> str:
+    """Compact, rich context for Workers AI: retrieval-ranked structured
+    chunks (subject/topic/disease-template fields + source id), at most
+    two chunks per topic so one topic cannot crowd out the rest."""
     parts = []
     total = 0
-    for c in ordered:
-        t = f"[{c['id']}] {c['text']}"
+    per_topic: Counter = Counter()
+    for c in chunks:
+        key = (c.get("subject"), c.get("topic"))
+        if per_topic[key] >= 2:
+            continue
+        t = f"[{c['id']}]\n{c['text']}"
         if total + len(t) > max_chars:
-            break
+            continue
+        per_topic[key] += 1
         parts.append(t)
         total += len(t)
     return "\n\n".join(parts)
 
 
 def support_score(claim: str, chunks: list[dict]) -> float:
-    """Fraction of claim content stems present in retrieved sources."""
+    load_corpus()
     ct = _stems(claim)
     if not ct:
         return 1.0
-    src: set[str] = set()
+    src: set[int] = set()
     for c in chunks:
-        src |= c["_stems"]
-    return len(ct & src) / len(ct)
+        src.update(c["s"])
+    hit = sum(1 for s in ct if _sid(s) in src)
+    return hit / len(ct)
 
 
 # ---------------- post-generation topic consistency ----------------
 
 _SENT_SPLIT = re.compile(r"[.؟!؛\n]+")
-# Organ-context stems that may legitimately appear around any cardiac topic.
 _CONTEXT_STEMS = {"قلب"}
 
 
-def _foreign_topic_stems(terms: set[str]) -> set[str]:
-    corpus = load_corpus()
-    foreign: set[str] = set()
-    for c in corpus:
-        foreign |= c["_topic_stems"]
-    return foreign - terms - _CONTEXT_STEMS
-
-
-def topic_consistency(question: str, texts: list[str]) -> list[str]:
-    """Reject generated text that drifts off the question's topic.
-
-    Checks speech and board text alike:
-    - foreign linkage: a sentence tying a question term that is foreign
-      to the corpus (e.g. «الدرق») to a corpus topic («الصمام التاجي»);
-    - anchor absence: none of the question's topic terms appears at all;
-    - foreign dominance: foreign topic terms swamp the question's terms.
-    """
+def topic_consistency(question: str, texts: list[str], chunks: list[dict] | None = None) -> list[str]:
+    """Reject generated text that drifts off the question's topic/subjects."""
     problems: list[str] = []
+    load_corpus()
     terms = topic_terms(question)
     if not terms:
         return problems
-    load_corpus()
-    foreign_q = {t for t in terms if _df.get(t, 0) == 0}
-    foreign_topics = _foreign_topic_stems(terms)
+    term_ids = {_sid(t) for t in terms}
+    retrieved_subjects = {c.get("subject") for c in (chunks or [])}
+    own_topic_ids: set[int] = set(term_ids)
+    for s in retrieved_subjects:
+        own_topic_ids |= _subject_topics.get(s, set())
+    own_topic_ids |= {_sid(s) for s in _CONTEXT_STEMS}
+    foreign_by_subject: dict[str, set[int]] = {}
+    for subj, tids in _subject_topics.items():
+        if subj in retrieved_subjects:
+            continue
+        f = tids - own_topic_ids
+        if f:
+            foreign_by_subject[subj] = f
+
     joined = "\n".join(texts)
     if re.search(r"[一-鿿぀-ヿ가-힯Ḁ-ỿ]", joined):
         problems.append("foreign script in generated text")
-    gen_stems = _stem_list(joined)
-    gen_counts = Counter(gen_stems)
+    gen_counts = Counter(_sid(s) for s in _stem_list(joined))
+    valve_ids = {_sid(v) for v in _VALVES} - {-1}
+    q_valves = term_ids & valve_ids
 
+    all_foreign = set().union(*foreign_by_subject.values()) if foreign_by_subject else set()
+    foreign_dist = {t for t in all_foreign if _distinctive(t)}
+    valve_stem = _sid("صمام")
     for sent in _SENT_SPLIT.split(joined):
-        s_stems = set(_stem_list(sent))
-        if foreign_q and (s_stems & foreign_q) and (s_stems & foreign_topics):
-            problems.append("foreign topic linkage in generated text")
-            break
-        # Valve confusion: a sentence tying the question's valve to a
-        # different valve (e.g. mitral «also known as aortic») is mixing.
-        valve_stems = {"تاج", "ابهر", "اورط", "شرف"}
-        q_valves = terms & valve_stems
-        if q_valves and (s_stems & q_valves) and (s_stems & (valve_stems - q_valves)):
-            problems.append("valve confusion in generated text")
-            break
+        s_ids = {_sid(s) for s in _stem_list(sent)}
+        if s_ids & term_ids:
+            hits = s_ids & foreign_dist
+            # Linkage: >=2 distinctive foreign topic stems (one of them
+            # rare) in a sentence about the question's topic, or the
+            # valve pair (صمام + a valve name) in a non-valve lesson.
+            if len(hits) >= 2 and any(_df_of(t) <= 1500 for t in hits):
+                problems.append("foreign topic linkage in generated text")
+                break
+            if not q_valves and valve_stem in s_ids and (s_ids & valve_ids):
+                problems.append("foreign topic linkage in generated text")
+                break
+            if q_valves and (s_ids & (valve_ids - q_valves)):
+                problems.append("valve confusion in generated text")
+                break
 
-    q_hits = sum(gen_counts.get(t, 0) for t in terms)
+    q_hits = sum(gen_counts.get(t, 0) for t in term_ids)
     if q_hits == 0:
         problems.append("question topic absent from generated text")
         return problems
-    foreign_hits = sum(gen_counts.get(t, 0) for t in foreign_topics)
-    if foreign_hits > 4 * q_hits:
-        problems.append(f"foreign topic dominance ({foreign_hits} vs {q_hits})")
+    for subj, fids in foreign_by_subject.items():
+        hits = sum(gen_counts.get(t, 0) for t in fids if _distinctive(t))
+        if hits > 3 * q_hits and hits >= 6:
+            problems.append(f"foreign subject dominance ({subj}: {hits} vs {q_hits})")
+            break
     return problems

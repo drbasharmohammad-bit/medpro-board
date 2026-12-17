@@ -111,7 +111,7 @@ def board_turn(body: TurnIn):
 
 
 def _refusal_text() -> str:
-    scope = "، ".join(sources.scope_topics())
+    scope = sources.scope_summary()
     return (f"هذا الموضوع خارج مصادري الحالية، فلن أجيب عنه حتى لا أخلط بين المواضيع. "
             f"مصادري الحالية تغطي: {scope}. اسألني عن أحد هذه المواضيع، أو انتظر توسعة المصادر.")
 
@@ -131,7 +131,7 @@ def _chat_topic_query(messages: list[dict]) -> str:
 @app.post("/chat")
 def chat(body: ChatIn):
     query = _chat_topic_query(body.messages)
-    rel = sources.assess_relevance(query, k=6)
+    rel = sources.assess_relevance(query, k=8)
     if not rel["ok"]:
         return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
     chunks = rel["chunks"]
@@ -139,13 +139,14 @@ def chat(body: ChatIn):
     messages = [{"role": "system", "content": CHAT_SYSTEM + "\n\nنص المصدر:\n" + ctx}]
     messages += [m for m in body.messages if m.get("role") in ("user", "assistant")][-8:]
     def _reply_problems(text: str) -> list[str]:
-        probs = sources.topic_consistency(query, [text])
+        probs = sources.topic_consistency(query, [text], chunks)
         if sources.support_score(text, chunks) < 0.35:
             probs.append("weak source support")
         if re.search(r"[一-鿿぀-ヿ가-힯]", text):
             probs.append("foreign script in reply")
         return probs
 
+    neurons0 = cf_client.usage_report().get("neurons", 0.0)
     reply = cf_client.chat_text(messages, strong=True, max_tokens=900, temperature=0.2)
     problems = _reply_problems(reply)
     if problems:
@@ -156,7 +157,8 @@ def chat(body: ChatIn):
                                     temperature=0.15, cache=False)
         if _reply_problems(reply):
             return {"reply": _refusal_text(), "sourceIds": [], "refused": True}
-    return {"reply": reply, "sourceIds": [c["id"] for c in chunks]}
+    return {"reply": reply, "sourceIds": [c["id"] for c in chunks],
+            "neurons": round(cf_client.usage_report().get("neurons", 0.0) - neurons0, 1)}
 
 
 @app.post("/stt")
@@ -224,7 +226,7 @@ def exam(body: ExamIn):
     qs = [q for q in qs
           if not sources.topic_consistency(
               body.subject,
-              [q.get("stem", ""), q.get("explanation", "")] + list(q.get("options", [])))]
+              [q.get("stem", ""), q.get("explanation", "")] + list(q.get("options", [])), chunks)]
     if not qs:
         return {"questions": [], "sourceIds": [], "refused": True, "reply": _refusal_text()}
     return {"questions": qs, "sourceIds": [c["id"] for c in chunks]}
