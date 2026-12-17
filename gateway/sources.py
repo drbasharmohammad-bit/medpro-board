@@ -198,15 +198,30 @@ def load_corpus() -> list[dict]:
     _idf = {sid: math.log((n + 1) / (len(p) + 1)) + 1.0 for sid, p in _postings.items()}
     # Topic-subject spread per stem: distinctive topic stems are those
     # naming few subjects and not corpus-ubiquitous.
-    global _topic_spread
+    global _topic_spread, _topic_phrases
     _topic_spread = {}
     for tids in _subject_topics.values():
         for t in tids:
             _topic_spread[t] = _topic_spread.get(t, 0) + 1
+    seen_phrases = set()
+    _topic_phrases = []
+    for c in _corpus:
+        ts = frozenset(c["ts"])
+        if 2 <= len(ts) <= 6:
+            key = (c.get("subject"), ts)
+            if key not in seen_phrases:
+                seen_phrases.add(key)
+                _topic_phrases.append(key)
     return _corpus
 
 
 _topic_spread: dict[int, int] = {}
+_topic_phrases: list = []
+_RELATIONAL_WORDS = (
+    "يؤثر تؤثر أثر تأثير يسبب تسبب سبب يؤدي تؤدي أدى يحدث تحدث حدث ينتج تنتج نتج "
+    "يرفع ترفع رفع يخفض تخفض خفض يزيد تزيد زاد ينقص تنقص نقص يرتبط ترتبط يصاحب تصاحب يترافق تترافق"
+).split()
+_LATIN_OK = {"HBsAg", "HBeAg", "HBV", "DNA", "ECG", "VIP", "CEA", "CRP", "ESR", "MRI", "TSH", "T3", "T4"}
 
 
 def _distinctive(sid: int) -> bool:
@@ -400,36 +415,53 @@ def topic_consistency(question: str, texts: list[str], chunks: list[dict] | None
     joined = "\n".join(texts)
     if re.search(r"[一-鿿぀-ヿ가-힯Ḁ-ỿ]", joined):
         problems.append("foreign script in generated text")
+    for w in re.findall(r"[A-Za-z]{4,}", joined):
+        if not w.isupper() and w not in _LATIN_OK:
+            problems.append("foreign script in generated text")
+            break
     gen_counts = Counter(_sid(s) for s in _stem_list(joined))
     valve_ids = {_sid(v) for v in _VALVES} - {-1}
     q_valves = term_ids & valve_ids
 
-    all_foreign = set().union(*foreign_by_subject.values()) if foreign_by_subject else set()
-    foreign_dist = {t for t in all_foreign if _distinctive(t)}
+    # A foreign phrase only counts as mixing when the retrieved sources
+    # do not support it: symptom phrases grounded in the chunks (e.g.
+    # ضيق النفس in a mitral lesson) are legitimate medicine.
+    src_ids: set[int] = set()
+    for c in (chunks or []):
+        src_ids.update(c["s"])
+    foreign_phrases = []
+    for subj, ts in _topic_phrases:
+        if subj in retrieved_subjects:
+            continue
+        fpart = ts - own_topic_ids - src_ids
+        if len(fpart) >= 2:
+            foreign_phrases.append(fpart)
+    relational_ids = {_sid(_stem(_norm(w))) for w in _RELATIONAL_WORDS} - {-1}
     valve_stem = _sid("صمام")
+    valve_disease = {_sid(s) for s in ("تضيق", "قصور", "ارتجاع", "تدلي", "توسع")} - {-1}
     for sent in _SENT_SPLIT.split(joined):
         s_ids = {_sid(s) for s in _stem_list(sent)}
-        if s_ids & term_ids:
-            hits = s_ids & foreign_dist
-            # Linkage: >=2 distinctive foreign topic stems (one of them
-            # rare) in a sentence about the question's topic, or the
-            # valve pair (صمام + a valve name) in a non-valve lesson.
-            if len(hits) >= 2 and any(_df_of(t) <= 1500 for t in hits):
+        if not (s_ids & term_ids):
+            continue
+        relational = bool(s_ids & relational_ids)
+        if relational:
+            # Foreign disease phrase asserted about the question's topic.
+            if any(len(s_ids & fp) >= 2 for fp in foreign_phrases):
                 problems.append("foreign topic linkage in generated text")
                 break
-            if not q_valves and valve_stem in s_ids and (s_ids & valve_ids):
+            if valve_stem in s_ids and (s_ids & (valve_ids | valve_disease)) and not (s_ids & valve_ids & src_ids):
                 problems.append("foreign topic linkage in generated text")
                 break
-            if q_valves and (s_ids & (valve_ids - q_valves)):
-                problems.append("valve confusion in generated text")
-                break
+        if q_valves and (s_ids & (valve_ids - q_valves)):
+            problems.append("valve confusion in generated text")
+            break
 
     q_hits = sum(gen_counts.get(t, 0) for t in term_ids)
     if q_hits == 0:
         problems.append("question topic absent from generated text")
         return problems
     for subj, fids in foreign_by_subject.items():
-        hits = sum(gen_counts.get(t, 0) for t in fids if _distinctive(t))
+        hits = sum(gen_counts.get(t, 0) for t in fids if _distinctive(t) and t not in src_ids)
         if hits > 3 * q_hits and hits >= 6:
             problems.append(f"foreign subject dominance ({subj}: {hits} vs {q_hits})")
             break

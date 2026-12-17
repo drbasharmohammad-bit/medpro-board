@@ -37,7 +37,7 @@ def _post(body: dict, timeout: int = 120, attempts: int = 5) -> dict:
                     raw = resp.read()
                 except http.client.IncompleteRead as e:
                     raw = e.partial or b""
-                out = json.loads(raw.decode())
+                out = json.loads(raw.decode("utf-8", errors="ignore"))
             if not out.get("ok"):
                 raise RuntimeError(out.get("error", "cf error"))
             result = out.get("result", {})
@@ -70,7 +70,7 @@ def chat_text(messages: list[dict], strong: bool = False, max_tokens: int = 1200
             "temperature": temperature}
 
     def run():
-        result = _post(body, timeout=75, attempts=3)
+        result = _post(body, timeout=75, attempts=5)
         return result["choices"][0]["message"]["content"]
 
     if cache:
