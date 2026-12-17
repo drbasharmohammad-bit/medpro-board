@@ -188,6 +188,8 @@ def validate_steps(gen: dict, chunks: list[dict], question: str = "") -> list[st
             problems.append(f"step {i}: speech too short")
         if not isinstance(board, list) or not board or any(len(str(b).strip()) < 2 for b in board):
             problems.append(f"step {i}: boardText invalid")
+        if any("diagram" in str(b).lower() for b in board):
+            problems.append(f"step {i}: boardText echoes a directive")
         # grounding: key medical terms of the step must be supported by sources
         # (step 0 is the title/intro — its phrasing is presentational, exempt)
         if i > 0:
@@ -232,7 +234,8 @@ def layout_turn(question: str, gen: dict) -> dict:
     for i, s in enumerate(gen["steps"]):
         marks = []
         speech = (s.get("speechText") or "").strip()
-        board_lines = [str(b).strip() for b in (s.get("boardText") or []) if str(b).strip()]
+        board_lines = [str(b).strip() for b in (s.get("boardText") or [])
+                       if str(b).strip() and "diagram" not in str(b).lower()]
         highlight = (s.get("highlight") or "").strip() or None
         focus = {"cx": 800, "cy": min(y + 200, 2100), "zoom": 1.0}
 
