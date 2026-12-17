@@ -28,18 +28,12 @@ app = FastAPI(title="medpro-board-gateway")
 
 @app.on_event("startup")
 def _warm_refusal_strokes():
-    # Pre-compute refusal + corpus-vocabulary strokes in the background
-    # so refusals stay instant and live layout hits a warm cache.
-    import threading
-
-    def _warm():
-        try:
-            board_gen.refusal_turn("اشرح قصور الدرق")
-            board_gen.warm_stroke_cache()
-        except Exception:
-            pass
-
-    threading.Thread(target=_warm, daemon=True).start()
+    # Refusal strokes ship precomputed (stroke_cache.json); building the
+    # refusal turn once here only warms the in-memory turn cache.
+    try:
+        board_gen.refusal_turn("اشرح قصور الدرق")
+    except Exception:
+        pass
 
 CHAT_SYSTEM = """أنت مساعد ميد برو الطبي لطلاب الطب. أجب بالعربية الفصحى البسيطة اعتمادًا على نص المصدر المرفق فقط.
 إن لم تجد الجواب في المصدر قل صراحة إن المعلومة غير موجودة في مراجعنا. لا تخترع جرعات أو أرقامًا غير موجودة في المصدر.

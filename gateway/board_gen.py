@@ -29,6 +29,22 @@ _word_cache: dict[str, tuple] = {}
 _turn_cache: dict[str, dict] = {}
 
 
+def _load_stroke_cache() -> None:
+    """Precomputed strokes shipped as an asset: layout on the small
+    gateway instance must not skeletonize words at request time."""
+    path = os.path.join(os.path.dirname(__file__), "handwriting", "stroke_cache.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        for w, v in data.items():
+            _word_cache[w] = (v["s"], v["b"], v["p"], v["a"], v["h"])
+    except Exception:
+        pass
+
+
+_load_stroke_cache()
+
+
 def _word(w: str):
     if w not in _word_cache:
         _word_cache[w] = word_strokes_v2(FONT, FONT_PATH, w)
@@ -321,18 +337,3 @@ def build_turn(question: str) -> dict:
     _turn_cache[key] = turn
     return turn
 
-
-def warm_stroke_cache() -> int:
-    """Pre-compute strokes for corpus vocabulary so live layout is fast."""
-    words: set[str] = set()
-    for c in sources.load_corpus():
-        words.update(re.findall(r"[؀-ۿ]{2,}", c["text"] + " " + c.get("topic", "")))
-    words.update("خارج مصادري الحالية القلب والصمامات فقط تضيق الصمام التاجي الأذين الأيسر البطين وريقتان فوهة ضيقة ارتفاع الضغط إلى الرئتين".split())
-    n = 0
-    for w in words:
-        try:
-            _word(w)
-            n += 1
-        except Exception:
-            pass
-    return n
