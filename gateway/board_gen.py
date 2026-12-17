@@ -29,15 +29,30 @@ _word_cache: dict[str, tuple] = {}
 _turn_cache: dict[str, dict] = {}
 
 
+def _flat(strokes) -> list:
+    """Strokes as flat float arrays [x,y,w,t, x,y,w,t, ...] (low memory)."""
+    from array import array
+
+    out = []
+    for s in strokes:
+        flat = array("f")
+        for p in s:
+            flat.extend((float(p[0]), float(p[1]), float(p[2]), float(p[3])))
+        out.append(flat)
+    return out
+
+
 def _load_stroke_cache() -> None:
     """Precomputed strokes shipped as an asset: layout on the small
     gateway instance must not skeletonize words at request time."""
-    path = os.path.join(os.path.dirname(__file__), "handwriting", "stroke_cache.json")
+    path = os.path.join(os.path.dirname(__file__), "handwriting", "stroke_cache.json.gz")
     try:
-        with open(path, encoding="utf-8") as f:
+        import gzip
+
+        with gzip.open(path, "rt", encoding="utf-8") as f:
             data = json.load(f)
         for w, v in data.items():
-            _word_cache[w] = (v["s"], v["b"], v["p"], v["a"], v["h"])
+            _word_cache[w] = (_flat(v["s"]), v["b"], v["p"], v["a"], v["h"])
     except Exception:
         pass
 
@@ -46,8 +61,12 @@ _load_stroke_cache()
 
 
 def _word(w: str):
+    # Diacritic-insensitive: board words rarely need vocalization marks,
+    # and this keeps cache hit-rate high for model-generated variants.
+    w = re.sub(r"[ً-ٰٟ]", "", w)
     if w not in _word_cache:
-        _word_cache[w] = word_strokes_v2(FONT, FONT_PATH, w)
+        strokes, baseline, pad, adv, h = word_strokes_v2(FONT, FONT_PATH, w)
+        _word_cache[w] = (_flat(strokes), baseline, pad, adv, h)
     return _word_cache[w]
 
 
@@ -74,10 +93,10 @@ def text_mark(text: str, right_x: float, baseline_y: float, em: float,
         y0 = baseline_y + jitter - baseline * scale
         start_idx = len(paths)
         for s in strokes:
-            paths.append([[round(x0 + (p[0] - pad) * scale, 1),
-                           round(y0 + p[1] * scale, 1),
-                           round(max(1.2, p[2] * scale), 1),
-                           p[3]] for p in s])
+            paths.append([[round(x0 + (s[i] - pad) * scale, 1),
+                           round(y0 + s[i + 1] * scale, 1),
+                           round(max(1.2, s[i + 2] * scale), 1),
+                           int(s[i + 3])] for i in range(0, len(s), 4)])
         word_spans.append({"word": w, "pathStart": start_idx, "pathEnd": len(paths)})
         x_cursor -= ww + gap
     return {"kind": "text", "text": text, "color": COLORS[color],
