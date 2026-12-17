@@ -454,16 +454,18 @@ def lift_ms(dist, mean_speed):
 
 # ---------- word assembly ----------
 
-def word_strokes_v2(font, font_path, text, mean_speed=None):
+def word_strokes_v2(font, font_path, text, mean_speed=None, px_per_em=PX_PER_EM):
     """Returns (strokes, baseline_y, pad, adv_px, height).
 
     strokes: list of strokes; each stroke is a list of [x, y, w, t_ms]
-    in bitmap px (PX_PER_EM), t relative to word start.
+    in bitmap px (PX_PER_EM), t relative to word start. With a lower
+    px_per_em the bitmap work shrinks quadratically (small-instance
+    fallback for uncached words); outputs are scaled back to PX_PER_EM.
     """
-    bmp, baseline_y, scale, pad = render_word_bitmap(font, font_path, text)
+    bmp, baseline_y, scale, pad = render_word_bitmap(font, font_path, text, px_per_em=px_per_em)
     from skimage.morphology import binary_closing, disk
 
-    bmp = binary_closing(bmp, disk(2))
+    bmp = binary_closing(bmp, disk(max(1, round(2 * px_per_em / PX_PER_EM))))
     dist = ndimage.distance_transform_edt(bmp)
     skel = skeletonize(bmp)
     skel = prune_spurs(skel, dist)
@@ -471,7 +473,8 @@ def word_strokes_v2(font, font_path, text, mean_speed=None):
     merged = merge_strokes(raw)
     merged = bridge_gaps(merged, max_gap=int(0.04 * bmp.shape[0]))
 
-    em_px = PX_PER_EM
+    em_px = px_per_em
+    k = px_per_em / PX_PER_EM
     if mean_speed is None:
         mean_speed = 2.6 * em_px  # px/s: ~2.6 em per second natural pace
 
@@ -507,7 +510,7 @@ def word_strokes_v2(font, font_path, text, mean_speed=None):
     out = []
     t_cursor = 0.0
     prev_end = None
-    step_px = 4.0
+    step_px = 4.0 * k
     for s in ordered:
         pts = resample_uniform(s, step_px)
         if len(pts) < 2:
@@ -516,17 +519,17 @@ def word_strokes_v2(font, font_path, text, mean_speed=None):
                 x, y = pts[0]
                 xi = max(0, min(bmp.shape[1] - 1, int(round(x))))
                 yi = max(0, min(bmp.shape[0] - 1, int(round(y))))
-                w_dot = max(4.0, 2.0 * float(dist[yi, xi]))
+                w_dot = max(4.0 * k, 2.0 * float(dist[yi, xi]))
                 if prev_end is not None:
                     d = math.hypot(x - prev_end[0], y - prev_end[1])
                     t_cursor += lift_ms(d, mean_speed)
                 out.append([
                     [round(x, 1), round(y, 1), round(w_dot * 0.4, 1), round(t_cursor, 1)],
-                    [round(x + 1.5, 1), round(y + 1.0, 1), round(w_dot, 1), round(t_cursor + 55.0, 1)],
-                    [round(x + 3.0, 1), round(y + 2.0, 1), round(w_dot * 0.35, 1), round(t_cursor + 95.0, 1)],
+                    [round(x + 1.5 * k, 1), round(y + 1.0 * k, 1), round(w_dot, 1), round(t_cursor + 55.0, 1)],
+                    [round(x + 3.0 * k, 1), round(y + 2.0 * k, 1), round(w_dot * 0.35, 1), round(t_cursor + 95.0, 1)],
                 ])
                 t_cursor += 95.0
-                prev_end = (x + 3.0, y + 2.0)
+                prev_end = (x + 3.0 * k, y + 2.0 * k)
             continue
         pts = smooth_spline(pts, passes=3)
         # font width per point from distance transform (full width = 2*dist)
@@ -534,7 +537,7 @@ def word_strokes_v2(font, font_path, text, mean_speed=None):
         for (x, y) in pts:
             xi = max(0, min(bmp.shape[1] - 1, int(round(x))))
             yi = max(0, min(bmp.shape[0] - 1, int(round(y))))
-            wf.append(max(3.0, 2.0 * float(dist[yi, xi])))
+            wf.append(max(3.0 * k, 2.0 * float(dist[yi, xi])))
         # ink slightly thinner than the font body keeps counters (ض/ع/ص loops)
         # open; clamp junction blobs to 1.4x stroke median
         med = sorted(wf)[len(wf) // 2]
@@ -555,6 +558,10 @@ def word_strokes_v2(font, font_path, text, mean_speed=None):
 
     buf = shape_text(font, text)
     adv_px = sum(p.x_advance for p in buf.glyph_positions) * scale
+    if px_per_em != PX_PER_EM:
+        f = PX_PER_EM / px_per_em
+        out = [[[round(p[0] * f, 1), round(p[1] * f, 1), round(p[2] * f, 1), p[3]] for p in s] for s in out]
+        return out, baseline_y * f, pad * f, adv_px * f, bmp.shape[0] * f
     return out, baseline_y, pad, adv_px, bmp.shape[0]
 
 

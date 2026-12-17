@@ -65,7 +65,10 @@ def _word(w: str):
     # and this keeps cache hit-rate high for model-generated variants.
     w = re.sub(r"[ً-ٰٟ]", "", w)
     if w not in _word_cache:
-        strokes, baseline, pad, adv, h = word_strokes_v2(FONT, FONT_PATH, w)
+        # Uncached words are computed at reduced bitmap resolution: the
+        # full-resolution skeletonize spikes memory past the small
+        # instance limit. Cached words keep full quality.
+        strokes, baseline, pad, adv, h = word_strokes_v2(FONT, FONT_PATH, w, px_per_em=400)
         _word_cache[w] = (_flat(strokes), baseline, pad, adv, h)
     return _word_cache[w]
 
