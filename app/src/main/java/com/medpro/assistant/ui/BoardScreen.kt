@@ -92,7 +92,25 @@ fun BoardScreen(
                         if (player.currentStepIndex != lastStep) {
                             lastStep = player.currentStepIndex
                             player.currentStep()?.focus?.let {
-                                camera.setFocus(it, viewport.width.toFloat(), viewport.height.toFloat(), turn.boardWidth)
+                                // Cumulative ink bounds up to this step: the
+                                // camera fits them all, so no written word
+                                // is ever clipped at a screen edge.
+                                var minX = Float.MAX_VALUE; var minY = Float.MAX_VALUE
+                                var maxX = -Float.MAX_VALUE; var maxY = -Float.MAX_VALUE
+                                for (si in 0..player.currentStepIndex) {
+                                    for (m in turn.timeline.steps[si].marks) for (p in m.paths) for (pt in p.points) {
+                                        if (pt.x < minX) minX = pt.x
+                                        if (pt.y < minY) minY = pt.y
+                                        if (pt.x > maxX) maxX = pt.x
+                                        if (pt.y > maxY) maxY = pt.y
+                                    }
+                                }
+                                val bounds = if (minX <= maxX)
+                                    floatArrayOf(minX, minY, maxX, maxY) else null
+                                camera.setFocus(
+                                    it, viewport.width.toFloat(), viewport.height.toFloat(),
+                                    turn.boardWidth, bounds
+                                )
                             }
                         }
                         player.currentPenPoint()?.let {

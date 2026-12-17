@@ -46,13 +46,46 @@ class BoardCamera(
     private var targetCy = cy
     private var targetScale = scale
 
-    fun setFocus(focus: BoardFocus, viewportW: Float, viewportH: Float, boardW: Float) {
+    /** Cumulative ink bounds [minX, minY, maxX, maxY] the camera must keep visible. */
+    private var contentBounds: FloatArray? = null
+
+    fun setFocus(
+        focus: BoardFocus, viewportW: Float, viewportH: Float, boardW: Float,
+        content: FloatArray? = null
+    ) {
         // zoom 1.0 = board width fits viewport width
         val base = viewportW / boardW
-        targetScale = base * focus.zoom
-        targetCx = focus.cx
-        targetCy = focus.cy
+        contentBounds = content
+        var scaleWanted = base * focus.zoom
+        var cxWanted = focus.cx
+        var cyWanted = focus.cy
+        if (content != null) {
+            // Never let a focus zoom clip ink: fit the whole cumulative
+            // content (plus a margin) inside the viewport, and clamp the
+            // centre so every bound stays on screen. Proof frame of
+            // 16 Dec 2026 clipped «الأيسر» at the left edge without this.
+            val margin = 60f
+            val w = (content[2] - content[0]) + margin * 2f
+            val h = (content[3] - content[1]) + margin * 2f
+            if (w > 0f && h > 0f) {
+                val fit = min(viewportW / w, viewportH / h)
+                scaleWanted = min(scaleWanted, fit)
+            }
+            val halfW = viewportW / scaleWanted / 2f
+            val halfH = viewportH / scaleWanted / 2f
+            cxWanted = clampCentre(cxWanted, content[0], content[2], halfW, margin)
+            cyWanted = clampCentre(cyWanted, content[1], content[3], halfH, margin)
+        }
+        targetScale = scaleWanted
+        targetCx = cxWanted
+        targetCy = cyWanted
         following = true
+    }
+
+    private fun clampCentre(c: Float, lo: Float, hi: Float, half: Float, margin: Float): Float {
+        val minC = hi + margin - half
+        val maxC = lo - margin + half
+        return if (minC <= maxC) c.coerceIn(minC, maxC) else (lo + hi) / 2f
     }
 
     fun followPen(pen: BoardPoint, viewportW: Float, viewportH: Float) {
@@ -66,6 +99,11 @@ class BoardCamera(
         if (pen.x > targetCx + marginX) targetCx = pen.x - marginX
         if (pen.y < targetCy - marginY) targetCy = pen.y + marginY
         if (pen.y > targetCy + marginY) targetCy = pen.y - marginY
+        // Pen-follow must never push already-written ink off screen.
+        contentBounds?.let { b ->
+            targetCx = clampCentre(targetCx, b[0], b[2], halfW, 60f)
+            targetCy = clampCentre(targetCy, b[1], b[3], halfH, 60f)
+        }
     }
 
     fun panBy(dxScreen: Float, dyScreen: Float) {
@@ -209,19 +247,32 @@ class BoardPainter {
         vw: Float,
         vh: Float
     ) {
+        var pathIndex = 0
         for (mark in step.marks.sortedBy { it.order }) {
             for (path in mark.paths) {
                 if (!path.isTimed) continue
                 val vis = path.visibleByTime(nowMs)
-                if (vis.isNotEmpty()) drawTimedPath(scope, vis, mark, camera, vw, vh)
+                val active = vis.isNotEmpty() && nowMs < path.endMs
+                if (vis.isNotEmpty()) {
+                    drawTimedPath(scope, vis, mark, camera, vw, vh, nowMs, active, pathIndex)
+                }
+                pathIndex++
             }
         }
     }
 
+    private fun smoothstep01(x: Float): Float {
+        val c = x.coerceIn(0f, 1f)
+        return c * c * (3f - 2f * c)
+    }
+
     /**
-     * Variable-width ink by segment stamps (quad + vertex circles) — the
-     * per-point width carries the font ductus, speed taper and liftoff taper
-     * baked by the stroke generator (their taper/minWidth/maxWidth model).
+     * Segment ink with head/tail (their _segments/_length + _strokeHeadTween/
+     * _strokeTailTween model): the pen head advances along the measured
+     * segments; fresh ink just behind the head is thinner (wet) and settles
+     * to full width over ~140ms (the tail), while light ink dust specks
+     * (their InkDustPainter) sparkle deterministically around the head.
+     * Per-point width carries the server-baked pressure/taper dynamics.
      */
     private fun drawTimedPath(
         scope: DrawScope,
@@ -229,7 +280,10 @@ class BoardPainter {
         mark: BoardMark,
         camera: BoardCamera,
         vw: Float,
-        vh: Float
+        vh: Float,
+        nowMs: Long = Long.MAX_VALUE,
+        active: Boolean = false,
+        pathIndex: Int = 0
     ) {
         if (points.isEmpty()) return
         val color = Color(mark.colorArgb)
@@ -239,6 +293,8 @@ class BoardPainter {
             scope.drawCircle(color, radius = max(1f, points[0].w * scale / 2f), center = o)
             return
         }
+        fun tailFactor(ageMs: Long): Float =
+            if (!active) 1f else 0.55f + 0.45f * smoothstep01(ageMs / 140f)
         val quad = Path()
         for (i in 1 until points.size) {
             val a = points[i - 1]
@@ -250,8 +306,8 @@ class BoardPainter {
             val len = kotlin.math.hypot(dx, dy).coerceAtLeast(0.001f)
             val nx = -dy / len
             val ny = dx / len
-            val wa = max(0.8f, a.w * scale) / 2f
-            val wb = max(0.8f, b.w * scale) / 2f
+            val wa = max(0.8f, a.w * scale * tailFactor(nowMs - a.t)) / 2f
+            val wb = max(0.8f, b.w * scale * tailFactor(nowMs - b.t)) / 2f
             quad.reset()
             quad.moveTo(oa.x + nx * wa, oa.y + ny * wa)
             quad.lineTo(ob.x + nx * wb, ob.y + ny * wb)
@@ -263,6 +319,32 @@ class BoardPainter {
         }
         val first = camera.boardToScreen(points[0], vw, vh)
         scope.drawCircle(color, radius = max(0.8f, points[0].w * scale) / 2f, center = first)
+        if (active) drawInkDust(scope, points.last(), color, camera, vw, vh, nowMs, pathIndex)
+    }
+
+    /** Deterministic ink-dust specks around the pen head (90ms buckets). */
+    private fun drawInkDust(
+        scope: DrawScope,
+        head: BoardPoint,
+        color: Color,
+        camera: BoardCamera,
+        vw: Float,
+        vh: Float,
+        nowMs: Long,
+        pathIndex: Int
+    ) {
+        val o = camera.boardToScreen(head, vw, vh)
+        val bucket = (nowMs / 90L).toInt()
+        val fade = 1f - ((nowMs % 90L) / 90f)
+        for (k in 0 until 7) {
+            val seed = (pathIndex * 131 + k * 17 + bucket * 7) % 997
+            val ang = (seed % 360) * Math.PI / 180.0
+            val rad = (4 + (seed % 11)) * camera.scale * 2.2f
+            val x = o.x + (kotlin.math.cos(ang) * rad).toFloat()
+            val y = o.y + (kotlin.math.sin(ang) * rad).toFloat()
+            val r = max(0.6f, 1.6f * fade)
+            scope.drawCircle(color.copy(alpha = 0.55f * fade), radius = r, center = Offset(x, y))
+        }
     }
 
     private fun drawStep(

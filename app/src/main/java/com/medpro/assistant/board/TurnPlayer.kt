@@ -114,8 +114,23 @@ class TurnPlayer(
         val t = turn ?: return
         val step = t.timeline.steps[index]
         buffer?.prefetch(t.timeline.steps, index)
+        preparePen(step)
         speech.play(index)
         onStepStart(step)
+    }
+
+    /**
+     * Preparing-pen state (their whiteboardPreparingPenLabel): precompute
+     * segment lengths for this step's paths so the first writing frame
+     * never stalls on geometry setup.
+     */
+    private fun preparePen(step: BoardTimelineStep) {
+        for (mark in step.marks) {
+            for (path in mark.paths) {
+                @Suppress("UNUSED_EXPRESSION")
+                path.segments
+            }
+        }
     }
 
     fun currentStep(): BoardTimelineStep? = turn?.timeline?.steps?.getOrNull(currentStepIndex)

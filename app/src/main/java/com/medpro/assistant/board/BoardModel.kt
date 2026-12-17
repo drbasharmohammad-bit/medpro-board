@@ -23,14 +23,59 @@ data class BoardPoint(
 )
 
 data class BoardPath(val points: List<BoardPoint>) {
-    val length: Float by lazy {
+    /** Cumulative arc length at each point (their _segments/_length model):
+     *  the stroke is drawn by segments, the pen head advances along the
+     *  measured length, and the ink tail settles behind it. */
+    val segments: FloatArray by lazy {
+        val out = FloatArray(points.size)
         var sum = 0f
         for (i in 1 until points.size) {
             val dx = points[i].x - points[i - 1].x
             val dy = points[i].y - points[i - 1].y
             sum += kotlin.math.sqrt(dx * dx + dy * dy)
+            out[i] = sum
         }
-        sum
+        out
+    }
+
+    val length: Float get() = if (points.isEmpty()) 0f else segments[points.size - 1]
+
+    /** Point at arc length [s] (clamped), interpolated between segments. */
+    fun pointAtLength(s: Float): BoardPoint {
+        if (points.isEmpty()) return BoardPoint(0f, 0f)
+        if (s <= 0f) return points.first()
+        if (s >= length) return points.last()
+        var lo = 1
+        var hi = points.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi) / 2
+            if (segments[mid] < s) lo = mid + 1 else hi = mid
+        }
+        val a = points[lo - 1]
+        val b = points[lo]
+        val seg = (segments[lo] - segments[lo - 1]).coerceAtLeast(0.001f)
+        val r = (s - segments[lo - 1]) / seg
+        return BoardPoint(
+            a.x + (b.x - a.x) * r, a.y + (b.y - a.y) * r,
+            w = a.w + (b.w - a.w) * r, t = a.t + ((b.t - a.t) * r).toLong()
+        )
+    }
+
+    /** Pen head state at [tMs]: head point + arc length travelled + speed. */
+    data class HeadState(val point: BoardPoint, val arc: Float, val speed: Float)
+
+    fun headAtTime(tMs: Long): HeadState? {
+        val vis = visibleByTime(tMs)
+        if (vis.isEmpty()) return null
+        val head = vis.last()
+        val arc = if (vis.size >= 2) segments[vis.size - 2] +
+            kotlin.math.hypot(head.x - vis[vis.size - 2].x, head.y - vis[vis.size - 2].y)
+        else 0f
+        val speed = if (vis.size >= 2) {
+            val dt = (head.t - vis[vis.size - 2].t).coerceAtLeast(1)
+            kotlin.math.hypot(head.x - vis[vis.size - 2].x, head.y - vis[vis.size - 2].y) / dt * 1000f
+        } else 0f
+        return HeadState(head, arc, speed)
     }
 
     val isTimed: Boolean get() = points.isNotEmpty() && points[0].t >= 0

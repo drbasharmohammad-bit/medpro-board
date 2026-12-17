@@ -141,17 +141,20 @@ def align_step(marks, word_timings, duration_ms):
     for k, (i, u) in enumerate(anchors):
         w0, w1 = u["win"]
         start = max(0.0, w0 - 30.0)
-        end = w1 + 140.0
         natural = max(u["natural"], 120.0)
-        min_dur = natural * 0.30
-        if end - start < min_dur:
-            end = start + min_dur
+        # Natural teaching pace first: ink may run past the spoken word
+        # (the teacher keeps writing a beat), compressed at most ~1.5x
+        # and stretched at most 1.2x relative to its recorded rhythm.
+        window = (w1 + 140.0) - start
+        dur = min(max(natural, window * 0.85), natural * 1.2)
+        dur = max(dur, natural * 0.62)
+        end = start + dur
         if k + 1 < len(anchors):
             next_start = max(0.0, anchors[k + 1][1]["win"][0] - 30.0)
             end = min(end, next_start - 40.0)
-            end = max(end, start + 150.0)
+            end = max(end, start + min(150.0, natural * 0.62))
         starts[i] = start
-        ends[i] = min(end, limit)
+        ends[i] = end
 
     def fill_gap(idxs, gap_start, gap_end):
         if not idxs:
@@ -176,14 +179,12 @@ def align_step(marks, word_timings, duration_ms):
             if k + 1 < len(anchors):
                 fill_gap(gap_idxs, ends[i] + 30.0, starts[nxt] - 30.0)
             else:
-                # tail: natural pace, but always compressed into the step
-                # (at most ~700ms of overrun past the speech limit)
-                avail = limit - (ends[i] + 30.0)
+                # tail: natural pace; the step duration grows to fit the
+                # ink (layout_turn extends speechDurationMs to ink end).
                 need = sum(max(units[j]["natural"], 120.0) for j in gap_idxs)
-                tail_span = min(need, avail) if avail > 0 else min(need, 350.0)
-                fill_gap(gap_idxs, ends[i] + 30.0, ends[i] + 30.0 + tail_span)
+                fill_gap(gap_idxs, ends[i] + 30.0, ends[i] + 30.0 + need)
     else:
-        fill_gap(list(range(len(units))), 0.0, min(total_natural, limit))
+        fill_gap(list(range(len(units))), 0.0, total_natural)
 
     # Bake times (profile shape preserved per unit). Lift travel is absorbed
     # into each unit's window start so anchors hold.
@@ -201,7 +202,9 @@ def align_step(marks, word_timings, duration_ms):
                 end = max(end, start + 60.0)
         natural = max(u["natural"], 120.0)
         t0 = min(p[3] for path in u["paths"] for p in path)
-        scale = (end - start) / natural
+        # Speed cap: never rush the pen past ~1.6x its recorded rhythm.
+        scale = max(0.62, min(1.3, (end - start) / natural))
+        end = start + natural * scale
         for path in u["paths"]:
             for p in path:
                 p[3] = round(start + (p[3] - t0) * scale, 1)
