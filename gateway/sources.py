@@ -32,7 +32,8 @@ _GENERIC = set(
     "اشرح شرح اذكر عرف تعريف لخص ملخص ماذا كيف لماذا معلومات حول علاج اسباب سبب "
     "اعراض عرض علامات تشخيص مضاعفات اليه دور وظيفه اهم فرق مقارنه حاله مرض "
     "طبيه طبي سؤال جواب مثال امثله نوع انواع مراحل خطوات طريقه متى اين هل "
-    "وضح بين قارن ناقش اكتب اعطني اريد بدي ممكن لو سمحت".split()
+    "وضح بين قارن ناقش اكتب اعطني اريد بدي ممكن لو سمحت تفصيل اختصار موجز "
+    "مفصل مبسط بسيط عربيه عربي انجليزيه لي لنا معنى يعني قصدك".split()
 )
 
 _SUFFIXES = ("يات", "ات", "ون", "ين", "ان", "ها", "هم", "هن", "نا", "كم", "كن", "يه", "ه", "ي", "ك")
@@ -48,7 +49,7 @@ def _norm(text: str) -> str:
 def _stem(tok: str) -> str:
     """Light Arabic stem: strip definite article + common suffixes."""
     t = tok
-    if t.startswith("وال") and len(t) > 5:
+    if t[:3] in ("وال", "بال", "كال", "فال") and len(t) > 5:
         t = t[3:]
     elif t.startswith("ال") and len(t) > 4:
         t = t[2:]
@@ -59,8 +60,11 @@ def _stem(tok: str) -> str:
     return t
 
 
+_WORD_RE = re.compile(r"[A-Za-zء-يٮ-ۓ]{3,}")
+
+
 def _tokens(text: str) -> set[str]:
-    toks = re.findall(r"[؀-ۿa-zA-Z]{3,}", _norm(text).lower())
+    toks = _WORD_RE.findall(_norm(text).lower())
     return {t for t in toks if t not in _STOP}
 
 
@@ -69,7 +73,7 @@ def _stems(text: str) -> set[str]:
 
 
 def _stem_list(text: str) -> list[str]:
-    toks = re.findall(r"[؀-ۿa-zA-Z]{3,}", _norm(text).lower())
+    toks = _WORD_RE.findall(_norm(text).lower())
     return [_stem(t) for t in toks if t not in _STOP]
 
 
@@ -103,7 +107,19 @@ def _idf_of(stem: str) -> float:
 
 def topic_terms(query: str) -> set[str]:
     """The question's subject terms (stems), instruction/aspect words removed."""
-    return {s for s in _stems(query) if s not in _GENERIC_STEMS}
+    load_corpus()
+    out: set[str] = set()
+    for s in _stems(query):
+        # Attached conjunction/preposition (وقصور، باختصار): canonicalize
+        # only when the stripped form is a known corpus/generic stem, so
+        # real و-initial words (وريقة، وذمة) are never mangled.
+        if len(s) >= 5 and s[0] in "وفبل":
+            cand = s[1:]
+            if cand in _GENERIC_STEMS or _df.get(cand, 0) > 0:
+                s = cand
+        if s not in _GENERIC_STEMS:
+            out.add(s)
+    return out
 
 
 def _chunk_coverage(terms: set[str], chunk: dict) -> float:
